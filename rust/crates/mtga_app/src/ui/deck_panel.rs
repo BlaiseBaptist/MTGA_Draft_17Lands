@@ -9,6 +9,7 @@ use std::sync::{
 use eframe::egui::{self, RichText, Ui};
 use mtga_core::advisor::deck_builder::{DeckSuggestion, suggest_deck};
 use mtga_core::card::Card;
+use mtga_core::card_logic::copy_deck;
 use mtga_core::set_metrics::SetMetrics;
 
 use crate::session::PoolEntry;
@@ -119,6 +120,12 @@ impl DeckPanel {
                 }
             });
         let suggestion = &suggestions[self.selected];
+        if ui.button("Copy to Arena").clicked() {
+            ui.ctx().copy_text(copy_deck(
+                &suggestion.deck_cards,
+                &suggestion.sideboard_cards,
+            ));
+        }
         egui::ScrollArea::vertical()
             .id_salt("deck_suggestion_cards")
             .auto_shrink([false, false])
@@ -200,5 +207,47 @@ mod tests {
         panel.poll(&input(2));
         assert!(panel.suggestions.is_none());
         assert!(panel.pending.is_none());
+    }
+
+    fn card(name: &str, count: i64) -> Card {
+        let mut card = Card::named(name);
+        card.count = Some(count);
+        card
+    }
+
+    #[test]
+    fn arena_export_keeps_stacked_cards_and_basic_lands_in_deck_order() {
+        let deck = vec![
+            card("Grizzly Bears", 2),
+            card("Island", 9),
+            card("Swamp", 8),
+        ];
+
+        assert_eq!(
+            copy_deck(&deck, &[]),
+            "Deck\n2 Grizzly Bears\n9 Island\n8 Swamp\n"
+        );
+    }
+
+    #[test]
+    fn arena_export_includes_a_nonempty_sideboard_after_a_blank_line() {
+        let deck = vec![card("Opt", 1)];
+        let sideboard = vec![card("Negate", 2), card("Island", 1)];
+
+        assert_eq!(
+            copy_deck(&deck, &sideboard),
+            "Deck\n1 Opt\n\nSideboard\n2 Negate\n1 Island\n"
+        );
+    }
+
+    #[test]
+    fn arena_export_matches_python_defaults_and_empty_edge_cases() {
+        let zero = Card {
+            count: Some(0),
+            ..Card::default()
+        };
+
+        assert_eq!(copy_deck(&[zero], &[]), "Deck\n0 Unknown\n");
+        assert_eq!(copy_deck(&[], &[]), "Deck\n");
     }
 }

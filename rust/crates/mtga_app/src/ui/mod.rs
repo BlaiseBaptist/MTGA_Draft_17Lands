@@ -13,11 +13,12 @@ mod top_bar;
 mod widgets;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{self, Frame, Margin, Panel};
 
 use crate::catalog::{self, DatasetFile};
+use crate::dataset_sync;
 use crate::draft::{DemoDraft, DraftSnapshot, DraftSource, WaitingSource};
 use crate::images::ImageCache;
 use crate::live::{self, LiveDraft};
@@ -42,6 +43,8 @@ pub struct Config {
     /// `Some` runs the demo draft; `None` waits for a real source.
     pub demo: Option<DemoOptions>,
     pub live: Option<live::Config>,
+    /// Separate Rust-owned folder for the explicit Datasets-tab sync action.
+    pub managed_sets_dir: Option<PathBuf>,
     pub overlay: bool,
     pub image_dir: PathBuf,
 }
@@ -53,6 +56,15 @@ pub(crate) struct UiState {
     tab: Tab,
     tabs_visible: bool,
     sidebar_visible: bool,
+}
+
+enum SyncEvent {
+    Progress(String),
+    Finished(Result<(), String>),
+}
+
+struct Syncing {
+    events: Receiver<SyncEvent>,
 }
 
 struct Loading {
@@ -68,6 +80,9 @@ pub struct MtgaApp {
     error: Option<String>,
     live_note: Option<String>,
     live: Option<LiveDraft>,
+    managed_sets_dir: Option<PathBuf>,
+    syncing: Option<Syncing>,
+    sync_status: Option<String>,
     overlay: bool,
     players: i64,
     cards_per_pick: i64,
@@ -95,6 +110,9 @@ impl MtgaApp {
             error: None,
             live_note: None,
             live,
+            managed_sets_dir: config.managed_sets_dir,
+            syncing: None,
+            sync_status: None,
             overlay: config.overlay,
             players: 8,
             cards_per_pick: 1,
@@ -136,6 +154,65 @@ impl MtgaApp {
             path: path.to_path_buf(),
             done: rx,
         });
+    }
+
+    pub(crate) fn start_dataset_sync(&mut self, ctx: &egui::Context) {
+        let Some(destination) = self.managed_sets_dir.clone() else {
+            return;
+        };
+        if self.live.is_some() || self.syncing.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let repaint = ctx.clone();
+        self.sync_status = Some("Starting explicit dataset sync…".to_owned());
+        std::thread::spawn(move || {
+            let mut progress = |message: &str| {
+                let _ = tx.send(SyncEvent::Progress(message.to_owned()));
+                repaint.request_repaint();
+            };
+            let result = dataset_sync::sync(&destination, &mut progress);
+            let _ = tx.send(SyncEvent::Finished(result));
+            repaint.request_repaint();
+        });
+        self.syncing = Some(Syncing { events: rx });
+    }
+
+    fn poll_dataset_sync(&mut self) {
+        let Some(syncing) = &self.syncing else { return };
+        let mut completed = None;
+        loop {
+            match syncing.events.try_recv() {
+                Ok(SyncEvent::Progress(message)) => self.sync_status = Some(message),
+                Ok(SyncEvent::Finished(result)) => {
+                    completed = Some(result);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    completed = Some(Err("Dataset sync worker stopped unexpectedly.".to_owned()));
+                    break;
+                }
+            }
+        }
+        let Some(result) = completed else { return };
+        self.syncing = None;
+        match result {
+            Ok(()) => {
+                let destination = self
+                    .managed_sets_dir
+                    .as_ref()
+                    .expect("sync destination exists");
+                self.files
+                    .retain(|file| !file.path.starts_with(destination));
+                self.files.extend(catalog::scan_dir(destination));
+                self.files.sort_by(|a, b| {
+                    (&a.set, &a.event, &a.users).cmp(&(&b.set, &b.event, &b.users))
+                });
+                self.sync_status = Some("Dataset sync finished. Catalog rescanned.".to_owned());
+            }
+            Err(error) => self.sync_status = Some(format!("Dataset sync failed: {error}")),
+        }
     }
 
     fn poll_loading(&mut self) {
@@ -249,6 +326,7 @@ impl eframe::App for MtgaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_source(ui.ctx());
         self.poll_loading();
+        self.poll_dataset_sync();
         if self.overlay {
             egui::CentralPanel::default().show(ui, |ui| self.overlay(ui));
             return;

@@ -15,8 +15,10 @@ Options:
   --overlay             Use the compact draft view and a distinct Wayland app ID
   --pool <N>             Cards already picked when the demo starts (default 6)
   --seed <N>             Seed for the demo's random packs (default: from the clock)
-  --sets-dir <DIR>       Folder with dataset files (default: the demo file's folder,
-                         or no local data)
+  --sets-dir <DIR>       Read-only folder with existing dataset files (default: the demo
+                         file's folder, or no local data)
+  --managed-sets-dir <DIR>
+                         Separate Rust-managed destination for explicit dataset syncs
   -h, --help             Show this help";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -28,6 +30,8 @@ pub struct Args {
     pub pool: Option<usize>,
     pub seed: Option<u64>,
     pub sets_dir: Option<PathBuf>,
+    /// Explicit Rust-owned destination for desktop dataset syncs.
+    pub managed_sets_dir: Option<PathBuf>,
     pub help: bool,
 }
 
@@ -46,6 +50,9 @@ impl Args {
                 "--state-dir" => parsed.state_dir = Some(value("--state-dir")?.into()),
                 "--overlay" => parsed.overlay = true,
                 "--sets-dir" => parsed.sets_dir = Some(value("--sets-dir")?.into()),
+                "--managed-sets-dir" => {
+                    parsed.managed_sets_dir = Some(value("--managed-sets-dir")?.into())
+                }
                 "--pool" => {
                     let n: usize = value("--pool")?
                         .parse()
@@ -71,9 +78,15 @@ impl Args {
                 if parsed.state_dir.is_none() {
                     return Err("--log requires a separate --state-dir".into());
                 }
+                if parsed.managed_sets_dir.is_some() {
+                    return Err("--managed-sets-dir is unavailable in live-log mode".into());
+                }
             } else if parsed.state_dir.is_some() {
                 return Err("--state-dir is only used with --log".into());
             }
+        }
+        if parsed.sets_dir.is_some() && parsed.sets_dir == parsed.managed_sets_dir {
+            return Err("--managed-sets-dir must differ from the read-only --sets-dir".into());
         }
         Ok(parsed)
     }
@@ -109,9 +122,27 @@ mod tests {
     }
 
     #[test]
+    fn managed_destination_is_explicit_and_separate_from_input() {
+        let args = parse(&["--managed-sets-dir", "rust-sets"]).unwrap();
+        assert_eq!(args.managed_sets_dir, Some("rust-sets".into()));
+        assert!(parse(&["--sets-dir", "sets", "--managed-sets-dir", "sets"]).is_err());
+    }
+
+    #[test]
     fn live_mode_requires_separate_state_and_rejects_demo_options() {
         assert!(parse(&["--log", "Player.log"]).is_err());
         assert!(parse(&["--state-dir", "rust-state"]).is_err());
+        assert!(
+            parse(&[
+                "--log",
+                "a",
+                "--state-dir",
+                "b",
+                "--managed-sets-dir",
+                "sets"
+            ])
+            .is_err()
+        );
         assert!(parse(&["--log", "a", "--state-dir", "b", "--demo", "c"]).is_err());
         let args = parse(&[
             "--log",

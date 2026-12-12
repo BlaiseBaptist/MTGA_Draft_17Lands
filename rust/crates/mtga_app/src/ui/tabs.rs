@@ -88,14 +88,39 @@ impl MtgaApp {
     }
 
     fn datasets_tab(&mut self, ui: &mut Ui) {
-        if self.files.is_empty() {
-            placeholder(
-                ui,
-                "No local dataset files found. The desktop downloader isn't wired up yet.",
+        let ctx = ui.ctx().clone();
+        if let Some(destination) = self.managed_sets_dir.as_ref() {
+            let destination = destination.display().to_string();
+            ui.horizontal(|ui| {
+                let running = self.syncing.is_some();
+                if ui
+                    .add_enabled(!running, egui::Button::new("Sync official datasets"))
+                    .clicked()
+                {
+                    self.start_dataset_sync(&ctx);
+                }
+                ui.label(
+                    RichText::new(format!("Rust-managed destination: {}", destination))
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            ui.label(
+                RichText::new("This action never writes --sets-dir or the Python app folder.")
+                    .color(theme::TEXT_MUTED),
             );
+            if let Some(status) = &self.sync_status {
+                ui.label(status);
+            }
+            ui.separator();
+        } else if self.live.is_none() {
+            ui.label(RichText::new("To sync datasets, restart with --managed-sets-dir <DIR>. Existing --sets-dir data stays read-only.")
+                .color(theme::TEXT_MUTED));
+            ui.separator();
+        }
+        if self.files.is_empty() {
+            placeholder(ui, "No local dataset files found.");
             return;
         }
-        let ctx = ui.ctx().clone();
         let current = self.current.clone();
         let mut load = None;
         TableBuilder::new(ui)

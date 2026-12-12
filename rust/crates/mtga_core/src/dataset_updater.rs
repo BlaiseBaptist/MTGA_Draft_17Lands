@@ -75,7 +75,8 @@ static ISO_DATE_RE: LazyLock<Regex> =
 #[error("{0}")]
 pub struct FetchError(pub String);
 
-/// Why a dataset or the sync failed. Logged, never returned to callers.
+/// Why a dataset or the sync failed. [`DatasetUpdater::sync_datasets`] logs these;
+/// [`DatasetUpdater::try_sync_datasets`] returns them to explicit callers.
 #[derive(Debug, thiserror::Error)]
 pub enum DatasetError {
     /// A `ValueError` from Python, with its message.
@@ -488,13 +489,16 @@ impl DatasetUpdater {
         is_excluded: &dyn Fn(&str) -> bool,
         progress: &mut dyn FnMut(&str),
     ) {
-        if let Err(error) = self.run_sync(fetcher, is_excluded, progress) {
+        if let Err(error) = self.try_sync_datasets(fetcher, is_excluded, progress) {
             log::error!("Failed to sync datasets; kept cached data: {error}");
             progress("Skipped dataset sync. Kept cached data.");
         }
     }
 
-    fn run_sync(
+    /// Runs a sync and reports failures to the caller. Desktop callers use this
+    /// to show an explicit action outcome; [`Self::sync_datasets`] preserves the
+    /// Python-style log-and-continue entry point.
+    pub fn try_sync_datasets(
         &self,
         fetcher: &dyn DatasetFetcher,
         is_excluded: &dyn Fn(&str) -> bool,
