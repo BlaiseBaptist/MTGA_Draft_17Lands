@@ -4,10 +4,51 @@
 //! app. This module only writes the separate directory named by
 //! `--managed-sets-dir`, and only after the user presses the Datasets-tab button.
 
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use mtga_core::dataset_updater::{DatasetFetcher, DatasetUpdater, HttpFetcher};
+
+// Resolve existing symlinks but allow a new directory under an existing
+// parent. Refuse dangling symlinks instead of treating them as new paths.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Err(error);
+            };
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(resolve(parent)?.join(name)),
+                Err(e) => Err(e),
+                Ok(_) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub fn managed_destination(
+    path: &Path,
+    protected: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<PathBuf, String> {
+    let resolve = |path: &Path| {
+        std::path::absolute(path)
+            .and_then(|path| resolve(&path))
+            .map_err(|error| format!("Could not resolve {}: {error}", path.display()))
+    };
+    let destination = resolve(path)?;
+    for input in protected {
+        let input = resolve(input.as_ref())?;
+        if destination.starts_with(&input) || input.starts_with(&destination) {
+            return Err(format!(
+                "Rust-managed dataset folder overlaps {}",
+                input.display()
+            ));
+        }
+    }
+    Ok(destination)
+}
 
 /// Runs one user-requested sync. Callers provide a fake fetcher in tests and the
 /// real [`HttpFetcher`] in the desktop worker.
@@ -107,5 +148,19 @@ mod tests {
                 .iter()
                 .any(|message| message.contains("Downloading"))
         );
+    }
+
+    #[test]
+    fn rejects_managed_destinations_aliasing_the_read_only_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("Sets");
+        fs::create_dir(&input).unwrap();
+        let alias = root.path().join("alias");
+        std::os::unix::fs::symlink(&input, &alias).unwrap();
+        assert!(managed_destination(&alias, [&input]).is_err());
+        assert!(managed_destination(&alias.join("new"), [&input]).is_err());
+        let managed = root.path().join("managed");
+        assert!(managed_destination(&managed, [&input]).is_ok());
+        assert!(!managed.exists());
     }
 }

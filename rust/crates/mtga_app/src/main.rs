@@ -41,12 +41,28 @@ fn main() -> eframe::Result {
             }
         })
     });
+    let managed_sets_dir = args.managed_sets_dir.as_deref().map(|path| {
+        let python_data = mtga_core::paths::base_dir_for(
+            std::env::consts::OS,
+            std::env::home_dir().as_deref(),
+            std::path::Path::new("."),
+            None,
+        );
+        dataset_sync::managed_destination(
+            path,
+            sets_dir.iter().chain(std::iter::once(&python_data)),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("mtga_app: {error}");
+            std::process::exit(2);
+        })
+    });
     let mut files = sets_dir.as_deref().map_or_else(Vec::new, catalog::scan_dir);
     // This separate folder is the only catalog source the desktop sync may
     // mutate. It is deliberately unavailable in live mode, whose snapshot is
     // based solely on the input catalog above.
     if args.log.is_none()
-        && let Some(destination) = args.managed_sets_dir.as_deref()
+        && let Some(destination) = managed_sets_dir.as_deref()
     {
         files.extend(catalog::scan_dir(destination));
         files.sort_by(|a, b| (&a.set, &a.event, &a.users).cmp(&(&b.set, &b.event, &b.users)));
@@ -92,7 +108,7 @@ fn main() -> eframe::Result {
             seed,
         }),
         live,
-        managed_sets_dir: args.managed_sets_dir.clone(),
+        managed_sets_dir,
         overlay: args.overlay,
         // The image cache is disposable and is created lazily only after an
         // explicitly loaded dataset asks for a card image.
