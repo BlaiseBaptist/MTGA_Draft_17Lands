@@ -2,6 +2,7 @@
 
 mod catalog;
 mod cli;
+mod dataset_sync;
 mod draft;
 mod images;
 mod live;
@@ -41,6 +42,15 @@ fn main() -> eframe::Result {
         })
     });
     let mut files = sets_dir.as_deref().map_or_else(Vec::new, catalog::scan_dir);
+    // This separate folder is the only catalog source the desktop sync may
+    // mutate. It is deliberately unavailable in live mode, whose snapshot is
+    // based solely on the input catalog above.
+    if args.log.is_none()
+        && let Some(destination) = args.managed_sets_dir.as_deref()
+    {
+        files.extend(catalog::scan_dir(destination));
+        files.sort_by(|a, b| (&a.set, &a.event, &a.users).cmp(&(&b.set, &b.event, &b.users)));
+    }
     if let Some(demo) = &args.demo {
         // The demo file may not follow the naming scheme; list it anyway.
         if !files.iter().any(|f| f.path == *demo) {
@@ -82,6 +92,7 @@ fn main() -> eframe::Result {
             seed,
         }),
         live,
+        managed_sets_dir: args.managed_sets_dir.clone(),
         overlay: args.overlay,
         // The image cache is disposable and is created lazily only after an
         // explicitly loaded dataset asks for a card image.

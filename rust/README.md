@@ -67,7 +67,7 @@ The desktop app can demonstrate a draft or show a live pack and picked pool with
 a matching local dataset, and generate read-only deck suggestions. It is not a
 drop-in replacement for the Python app:
 the desktop does not yet wire in missing-card resolution from Arena's database,
-dataset downloads, or deck and Sealed editing.
+or deck and Sealed editing.
 
 ## Desktop demo
 
@@ -82,6 +82,21 @@ cargo run -p mtga_app -- --demo /path/to/BLB_PremierDraft_All_Data.json --seed 7
 The demo deals deterministic random packs, rates them through the Rust advisor,
 and supports selecting or double-clicking a card to take it. Card preview images
 may be fetched on demand; their disposable cache is in the system temp directory.
+
+### Explicit dataset sync
+
+The **Datasets** tab can refresh official data only when the app is started with
+an explicit Rust-owned destination. This is intentionally separate from
+`--sets-dir`: the latter is input-only and may be the Python app's `Sets`
+folder. The sync button is unavailable in live-log mode, runs on a worker, and
+rescans the desktop catalog after it finishes.
+
+```sh
+cargo run -p mtga_app -- --managed-sets-dir /path/to/rust-managed-Sets
+```
+
+Do not point `--managed-sets-dir` at the Python app folder. No download occurs
+at startup; the button is the only desktop sync trigger.
 
 ### Read an Arena log
 
