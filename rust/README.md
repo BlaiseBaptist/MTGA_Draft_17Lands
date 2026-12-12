@@ -6,16 +6,17 @@ first, macOS second, no Windows.
 
 ```sh
 cd rust
-cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo fmt --all --check
 ```
 
 ## Layout
 
 - `crates/mtga_core`: library with the ported logic (no UI, no I/O beyond what a
   module's Python original does).
-- `crates/mtga_core/src/lib.rs` declares every module, including empty stubs
-  (`//! Port of src/<name>.py — TODO`) for modules not ported yet. Fill in the
-  stub; you shouldn't need to edit `lib.rs`.
+- `crates/mtga_app`: native `egui`/`eframe` desktop program. It reads logs and
+  loads datasets off the UI thread.
 
 ## Conventions
 
@@ -33,9 +34,7 @@ cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check
   comment. Add edge-case tests where the Python has no coverage.
 - **Done** means `cargo test`, `cargo clippy --all-targets -- -D warnings` and
   `cargo fmt --check` all pass.
-- Keep dependencies minimal. Current ones: `serde`, `serde_json`
-  (`preserve_order`), `indexmap`, `regex`, `thiserror`. Add one only when it is
-  clearly needed.
+- Keep dependencies minimal. Keep desktop dependencies out of `mtga_core`.
 - Commits follow the repo `AGENTS.md` (Blaise's identity, signed, no AI
   attribution).
 
@@ -61,9 +60,65 @@ struct that deserializes the same JSON (`card_ratings` entries of
 
 ## Status
 
-Ported: `constants`, `mana_cost`, `card_utils`, `advisor::schema` (plus the
-`card` model), `file_extractor` (with the Arena database `CardSource`),
-`scryfall_tagger` and `ui_progress`. Stubs: `signals`, `set_metrics`, `tier_list`, `dataset_manifest`,
-`dataset_selection`, `limited_sets`, `configuration`, `notifications`, `utils`,
-`logger`. Not started: log scanner, `file_extractor`, dataset, 17Lands client,
-advisor engine/deck builder/simulator, UI.
+The core includes Arena log parsing and state recovery, Proton path and Arena
+database discovery, dataset loading/selection/sync, the 17Lands client, pick
+recommendations, and deck-scoring, construction and simulation primitives.
+The desktop app can demonstrate a draft or show a live pack and picked pool with
+a matching local dataset, and generate read-only deck suggestions. It is not a
+drop-in replacement for the Python app:
+the desktop does not yet wire in missing-card resolution from Arena's database,
+dataset downloads, or deck and Sealed editing.
+
+## Desktop demo
+
+Without arguments the app starts offline, in a waiting state, and does not
+read or write the Python app's data directory. Start the interactive demo with
+an explicit local 17Lands dataset:
+
+```sh
+cargo run -p mtga_app -- --demo /path/to/BLB_PremierDraft_All_Data.json --seed 7
+```
+
+The demo deals deterministic random packs, rates them through the Rust advisor,
+and supports selecting or double-clicking a card to take it. Card preview images
+may be fetched on demand; their disposable cache is in the system temp directory.
+
+### Read an Arena log
+
+```sh
+state=$(mktemp -d)
+cargo run -p mtga_app -- --log /path/to/Player.log \
+    --sets-dir /path/to/copied/Sets --state-dir "$state"
+```
+
+The app reads but never edits the Arena log. It chooses a local dataset by set
+and format and does not substitute stats from a different format. Always use a
+separate Rust state directory, not the Python app data directory. The window
+reports picks; only Arena can make them.
+
+### Compact overlay on Sway
+
+Add `--overlay` to the live-log command for a read-only view of the current
+pack and pool count. The window does not request global always-on-top behavior.
+To make it float on Sway, add this rule to your Sway config if desired:
+
+```sway
+for_window [app_id="^mtga-draft-tool-overlay$"] floating enable, sticky enable
+```
+
+The rule only targets the compact Wayland window, not the main dashboard.
+Floating and workspace behavior still need verification in a live Sway session.
+
+### Check scanner replay parity
+
+From the repository root, with the Python app's virtual environment:
+
+```sh
+.venv/bin/python rust/tools/compare_log_replay.py
+```
+
+This compares event, pack and pick, card IDs, pool, and recorded history after
+every append. All public draft fixtures run by default, with split lines,
+one-line and five-line batches, and the whole file. Pass specific fixture names
+or use `--log /path/to/copied/Player.log --chunks 5` for a read-only input copy.
+Each scanner writes to its own scratch folder. Do not commit personal logs.
