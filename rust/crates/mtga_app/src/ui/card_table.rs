@@ -242,7 +242,12 @@ impl<'a> Table<'a> {
                         row.col(|ui| {
                             if tint_rows {
                                 let tint = theme::row_tint(&data.card.mana_cost);
-                                ui.painter().rect_filled(ui.max_rect(), 0.0, tint);
+                                // Cover the gap between columns too.
+                                let gap = ui.spacing().item_spacing / 2.0;
+                                let cell = ui.max_rect().expand2(gap);
+                                ui.painter()
+                                    .with_clip_rect(cell)
+                                    .rect_filled(cell, 0.0, tint);
                             }
                             draw_cell(ui, field, text, data);
                         });

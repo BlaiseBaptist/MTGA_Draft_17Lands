@@ -8,8 +8,8 @@
 //!
 //! [`generate_sealed_shells`] calls `identify_top_pairs`, `build_variant_*` and
 //! `calculate_holistic_score`. Python defines those in `src/advisor/deck_scorer.py`
-//! and `src/advisor/deck_builder.py`, which are not ported yet, so they come in
-//! through [`ShellBuilders`]. Tests use a fake.
+//! and `src/advisor/deck_builder.py`; here they come in through
+//! [`ShellBuilders`], so tests can use a fake.
 //!
 //! Deviations from Python:
 //! - Cards are [`Card`]s, not dicts. A `count` of `null` counts as 1.

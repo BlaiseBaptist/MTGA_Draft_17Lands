@@ -1,11 +1,16 @@
-# Rust port of the MTGA Draft Tool
+# MTGA Draft Tool in Rust
 
-Work in progress. The Python app in `src/` stays the working app until the port
-replaces it; don't change `src/` or `tests/` from here. Targets: Linux/Sway
+The desktop app, ported from the Python code in `../src`. Targets: Linux/Sway
 first, macOS second, no Windows.
 
 ```sh
 cd rust
+cargo run --release -p mtga_app
+```
+
+Checks:
+
+```sh
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check
@@ -15,8 +20,14 @@ cargo fmt --all --check
 
 - `crates/mtga_core`: library with the ported logic (no UI, no I/O beyond what a
   module's Python original does).
-- `crates/mtga_app`: native `egui`/`eframe` desktop program. It reads logs and
-  loads datasets off the UI thread.
+- `crates/mtga_app`: native `egui`/`eframe` desktop program. Log reading, dataset
+  loading, downloads and deck building run on worker threads.
+  - `live.rs`: the worker that owns the log scanner.
+  - `session.rs`: a dataset plus the analysis of one draft snapshot. No UI types.
+  - `resolver.rs`: names for cards the dataset lacks (Arena's database, then
+    Scryfall).
+  - `ui/core.rs`: the state panels share, and the `Action`s they request.
+  - `ui/card_table.rs`: the table every view uses.
 
 ## Conventions
 
@@ -58,71 +69,59 @@ struct that deserializes the same JSON (`card_ratings` entries of
 - `card::SetFile` loads a whole dataset file. To check the loader against real
   data: `MTGA_SETS_DIR=<copy of Sets> cargo test --test real_data -- --ignored`.
 
-## Status
+## Using the app
 
-The core includes Arena log parsing and state recovery, Proton path and Arena
-database discovery, dataset loading/selection/sync, the 17Lands client, pick
-recommendations, and deck-scoring, construction and simulation primitives.
-The desktop app can demonstrate a draft or show a live pack and picked pool with
-a matching local dataset, and generate read-only deck suggestions. It is not a
-drop-in replacement for the Python app:
-the desktop does not yet wire in missing-card resolution from Arena's database,
-or deck and Sealed editing.
+Without options it finds Arena's log, fetches the set list, refreshes the
+official datasets and follows the draft. It only reads the Arena log.
+`--offline` starts without network access; `--help` lists the rest.
 
-## Desktop demo
+### Data folder
 
-Without arguments the app starts offline, in a waiting state, and does not
-read or write the Python app's data directory. Start the interactive demo with
-an explicit local 17Lands dataset:
+| | Folder |
+| --- | --- |
+| Linux | `~/.config/mtga-draft-tool` |
+| macOS | `~/Library/Application Support/mtga-draft-tool` |
 
-```sh
-cargo run -p mtga_app -- --demo /path/to/BLB_PremierDraft_All_Data.json --seed 7
-```
+`--data-dir` or `MTGA_DRAFT_TOOL_DIR` choose another one. On its first start the
+app copies settings, datasets, tier lists, draft logs and saved sessions from
+the Python app's `MTGA_Draft_Tool` folder. It never writes there, and refuses to
+use it as its own folder, so both apps keep working. The copy happens once;
+later changes in one app do not reach the other. File formats are the same.
 
-The demo deals deterministic random packs, rates them through the Rust advisor,
-and supports selecting or double-clicking a card to take it. Card preview images
-may be fetched on demand; their disposable cache is in the system temp directory.
-
-### Explicit dataset sync
-
-The **Datasets** tab can refresh official data only when the app is started with
-an explicit Rust-owned destination. This is intentionally separate from
-`--sets-dir`: the latter is input-only and may be the Python app's `Sets`
-folder. The sync button is unavailable in live-log mode, runs on a worker, and
-rescans the desktop catalog after it finishes.
+### Practice draft
 
 ```sh
-cargo run -p mtga_app -- --managed-sets-dir /path/to/rust-managed-Sets
+cargo run --release -p mtga_app -- --demo /path/to/BLB_PremierDraft_All_Data.json --seed 7
 ```
 
-Do not point `--managed-sets-dir` at the Python app folder. No download occurs
-at startup; the button is the only desktop sync trigger.
+deals random packs from that dataset. Double-click a card to take it.
 
-### Read an Arena log
+### Mini Mode on Sway
 
-```sh
-state=$(mktemp -d)
-cargo run -p mtga_app -- --log /path/to/Player.log \
-    --sets-dir /path/to/copied/Sets --state-dir "$state"
-```
-
-The app reads but never edits the Arena log. It chooses a local dataset by set
-and format and does not substitute stats from a different format. Always use a
-separate Rust state directory, not the Python app data directory. The window
-reports picks; only Arena can make them.
-
-### Compact overlay on Sway
-
-Add `--overlay` to the live-log command for a read-only view of the current
-pack and pool count. The window does not request global always-on-top behavior.
-To make it float on Sway, add this rule to your Sway config if desired:
+**Mini Mode** switches the window to a compact view. Started with `--overlay`,
+the app opens in that view with its own Wayland app ID, which a Sway rule can
+float:
 
 ```sway
 for_window [app_id="^mtga-draft-tool-overlay$"] floating enable, sticky enable
 ```
 
-The rule only targets the compact Wayland window, not the main dashboard.
-Floating and workspace behavior still need verification in a live Sway session.
+The app ID is fixed when the window opens, so the rule does not apply when
+switching to Mini Mode from the full window. "Always on top" has no effect on
+Wayland; `sticky` keeps the window visible on every workspace.
+
+## Differences from the Python app
+
+- Its own data folder, see above.
+- No Tk `.tcl` theme files. The built-in themes keep their names.
+- Columns are moved from the header's right-click menu instead of by dragging.
+- No splash screen: the window opens at once and reports progress in the top bar.
+- No check for a new application version. That check offers upstream's Python
+  releases, which would replace this app.
+- After a pick the pack view is empty until Arena sends the next pack, instead
+  of showing the old pack with the pick marked.
+
+## Development
 
 ### Check scanner replay parity
 

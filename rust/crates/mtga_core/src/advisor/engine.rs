@@ -1073,7 +1073,7 @@ mod tests {
     }
 
     // tests/test_brain_integration.py: the engine part of its two scenarios,
-    // with the mock dataset's cards and metrics (the Tk app is not ported).
+    // with the mock dataset's cards and metrics (not its Tk window).
 
     fn brain_cards() -> Vec<Card> {
         let c =

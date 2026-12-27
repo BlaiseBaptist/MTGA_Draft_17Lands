@@ -169,6 +169,15 @@ pub fn mana_colors(symbol: &str) -> (Color32, Color32) {
     }
 }
 
+/// Darken a signal color on light palettes, where the plain one is too pale.
+fn legible(color: Color32) -> Color32 {
+    if active().dark {
+        color
+    } else {
+        color.lerp_to_gamma(Color32::BLACK, 0.35)
+    }
+}
+
 /// Score color from red through amber to green, for 0..=100.
 pub fn score_color(score: f64) -> Color32 {
     let t = (score / 100.0).clamp(0.0, 1.0) as f32;
@@ -177,14 +186,14 @@ pub fn score_color(score: f64) -> Color32 {
     } else {
         (WARNING, SUCCESS, (t - 0.5) * 2.0)
     };
-    from.lerp_to_gamma(to, local)
+    legible(from.lerp_to_gamma(to, local))
 }
 
 /// Name color by rarity.
 pub fn rarity_color(rarity: &str) -> Color32 {
     match rarity {
-        "mythic" => Color32::from_rgb(0xf3, 0x7b, 0x2c),
-        "rare" => GOLD,
+        "mythic" => legible(Color32::from_rgb(0xf3, 0x7b, 0x2c)),
+        "rare" => legible(GOLD),
         "uncommon" => text().lerp_to_gamma(accent_bright(), 0.35),
         _ => text(),
     }

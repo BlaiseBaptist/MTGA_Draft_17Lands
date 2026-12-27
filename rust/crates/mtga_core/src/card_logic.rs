@@ -7,8 +7,7 @@
 //! - `get_functional_cmc` / `stack_cards` are re-exported from
 //!   [`crate::card_utils`] below, as in Python.
 //!
-//! Dependencies that are not ported yet or belong to other modules come in as
-//! small traits or plain parameters: [`SetMetricsSource`] (for `SetMetrics`),
+//! Dependencies that belong to other modules come in as small traits or plain parameters: [`SetMetricsSource`] (for `SetMetrics`),
 //! [`CardLookup`] (for `Dataset.get_data_by_id`), `TierData` (a plain map for
 //! the tier lists) and a closure for `identify_top_pairs` (in `deck_scorer`).
 //!

@@ -15,8 +15,8 @@
 //! - [`expected_wins`] with a negative `max_wins` or `max_losses` is not
 //!   supported (Python raises there too).
 //!
-//! The `build_variant_*` functions of `deck_builder.py` are not ported yet.
-//! [`VariantBuilders`] stands in for them; [`ShellScorer`] wraps one and
+//! The `build_variant_*` functions live in [`super::deck_builder`];
+//! [`VariantBuilders`] abstracts over them, and [`ShellScorer`] wraps one and
 //! implements [`ShellBuilders`] for the sealed shell generator, with the
 //! scoring parts coming from this module.
 
@@ -449,7 +449,7 @@ pub fn estimate_record(power_level: f64, is_bo3: bool) -> String {
 }
 
 /// The deck-building half of [`ShellBuilders`], which lives in
-/// `src/advisor/deck_builder.py` and is not ported yet. Same signatures as the
+/// `src/advisor/deck_builder.py`. Same signatures as the
 /// `build_variant_*` functions there.
 pub trait VariantBuilders {
     /// Python: `build_variant_consistency(pool, colors, metrics, tier_data)`.

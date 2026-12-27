@@ -63,7 +63,7 @@ if [[ "$platform" == linux ]]; then
 [Desktop Entry]
 Type=Application
 Name=MTGA Draft Tool
-Comment=Read-only MTG Arena draft companion
+Comment=MTG Arena draft companion
 Exec=mtga-draft-tool
 Terminal=false
 Categories=Game;Utility;
