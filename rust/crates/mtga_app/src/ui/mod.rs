@@ -161,6 +161,7 @@ impl MtgaApp {
                 analysis: Analysis::default(),
                 images: ImageCache::new(&ctx, config.paths.temp_folder().join("CardImages")),
                 actions: Vec::new(),
+                online: config.online,
                 paths: config.paths,
                 config: config.settings,
                 config_file: config.config_file,
@@ -277,6 +278,7 @@ impl MtgaApp {
     fn dataset_replaced(&mut self) {
         self.panels.deck.dataset_changed();
         self.panels.custom.dataset_changed();
+        self.panels.compare.dataset_changed();
         self.panels.sealed.dataset_changed();
         self.load_tiers();
         self.reanalyze();
@@ -543,6 +545,9 @@ impl eframe::App for MtgaApp {
         self.panels.settings.show(&ctx, &mut self.core);
         self.panels.sealed.show(&ctx, &mut self.core);
         self.panels.menu.poll(&mut self.core);
+        // Downloads finish even while their tab is hidden.
+        self.panels.datasets.poll(&mut self.core);
+        self.panels.tiers.poll(&mut self.core);
         self.run_actions(&ctx);
     }
 
