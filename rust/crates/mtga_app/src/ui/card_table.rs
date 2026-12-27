@@ -13,6 +13,7 @@ use mtga_core::card_logic::{
 };
 use mtga_core::constants::{COLUMN_FIELD_LABELS, lookup};
 use mtga_core::dataset::stat;
+use mtga_core::set_metrics::SetMetrics;
 use serde_json::{Map, Value, json};
 
 use super::core::{Action, Core};
@@ -21,7 +22,16 @@ use crate::session::{PackRow, PoolEntry};
 use crate::theme;
 
 const DEFAULT_COLUMNS: [&str; 3] = ["name", "value", "gihwr"];
+/// Sealed Studio's tables show what deck building needs, as in Python.
+const SEALED_COLUMNS: [&str; 6] = ["name", "count", "cmc", "types", "colors", "gihwr"];
 const MAX_COLUMNS: usize = 15;
+
+fn default_columns(view: &str) -> &'static [&'static str] {
+    match view {
+        "sealed_pool_table" | "sealed_deck_table" => &SEALED_COLUMNS,
+        _ => &DEFAULT_COLUMNS,
+    }
+}
 
 /// One card. Only `card` is required; the rest feeds its columns.
 #[derive(Debug, Clone)]
@@ -96,6 +106,7 @@ pub struct Table<'a> {
     filter: Option<&'a str>,
     selected: Option<&'a str>,
     draggable: bool,
+    metrics: Option<&'a SetMetrics>,
     menu: Option<RowMenu<'a>>,
 }
 
@@ -107,6 +118,7 @@ impl<'a> Table<'a> {
             filter: None,
             selected: None,
             draggable: false,
+            metrics: None,
             menu: None,
         }
     }
@@ -136,6 +148,12 @@ impl<'a> Table<'a> {
         self
     }
 
+    /// Grade win rates against these cards instead of the loaded dataset's.
+    pub fn metrics(mut self, metrics: &'a SetMetrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     pub fn menu(mut self, menu: RowMenu<'a>) -> Self {
         self.menu = Some(menu);
         self
@@ -149,12 +167,13 @@ impl<'a> Table<'a> {
             .to_owned();
         let configurable = self.columns.is_none();
         let columns = self.visible_columns(core);
+        let metrics = self.metrics.unwrap_or(core.session.metrics());
         let cells: Vec<Vec<String>> = rows
             .iter()
             .map(|row| {
                 columns
                     .iter()
-                    .map(|field| cell_text(row, field, &filter, core))
+                    .map(|field| cell_text(row, field, &filter, metrics, core))
                     .collect()
             })
             .collect();
@@ -180,7 +199,7 @@ impl<'a> Table<'a> {
         for field in &columns {
             table = table.column(match field.as_str() {
                 "name" => Column::remainder().at_least(120.0).clip(true),
-                "type" => Column::initial(110.0)
+                "type" | "types" => Column::initial(110.0)
                     .at_least(40.0)
                     .clip(true)
                     .resizable(true),
@@ -219,16 +238,18 @@ impl<'a> Table<'a> {
                         }
                         if configurable {
                             title.context_menu(|ui| {
-                                column_menu(ui, field, &columns, core, &mut edit);
+                                column_menu(ui, self.view, field, &columns, core, &mut edit);
                             });
                         }
                     });
                 }
                 if configurable {
                     header.col(|ui| {
-                        ui.menu_button("+", |ui| add_menu(ui, &columns, core, &mut edit))
-                            .response
-                            .on_hover_text("Add a column");
+                        ui.menu_button("+", |ui| {
+                            add_menu(ui, self.view, &columns, core, &mut edit)
+                        })
+                        .response
+                        .on_hover_text("Add a column");
                     });
                 }
             })
@@ -240,6 +261,8 @@ impl<'a> Table<'a> {
                     row.set_selected(self.selected == Some(name));
                     for (field, text) in columns.iter().zip(&cells[index]) {
                         row.col(|ui| {
+                            // Selectable text would take the row's clicks.
+                            ui.style_mut().interaction.selectable_labels = false;
                             if tint_rows {
                                 let tint = theme::row_tint(&data.card.mana_cost);
                                 ui.painter().rect_filled(ui.max_rect(), 0.0, tint);
@@ -300,7 +323,7 @@ impl<'a> Table<'a> {
             .get(self.view)
             .filter(|columns| !columns.is_empty())
             .cloned()
-            .unwrap_or_else(|| DEFAULT_COLUMNS.map(str::to_owned).into());
+            .unwrap_or_else(|| strings(default_columns(self.view)));
         display_order(&active, settings.column_display_orders.get(self.view))
     }
 }
@@ -314,6 +337,10 @@ fn display_order(active: &[String], saved: Option<&Vec<String>>) -> Vec<String> 
         }
     }
     order
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|v| (*v).to_owned()).collect()
 }
 
 fn header_label(field: &str) -> String {
@@ -332,7 +359,13 @@ fn column_help(field: &str, core: &Core) -> String {
         .unwrap_or_else(|| header_label(field))
 }
 
-fn cell_text(row: &TableRow, field: &str, filter: &str, core: &Core) -> String {
+fn cell_text(
+    row: &TableRow,
+    field: &str,
+    filter: &str,
+    metrics: &SetMetrics,
+    core: &Core,
+) -> String {
     let card = &row.card;
     let dash = || "-".to_owned();
     match field {
@@ -356,7 +389,7 @@ fn cell_text(row: &TableRow, field: &str, filter: &str, core: &Core) -> String {
         "colors" => card.colors.concat(),
         "cost" => card.mana_cost.clone(),
         "cmc" => card.cmc.to_string(),
-        "type" => format_types_for_ui(&card.types),
+        "type" | "types" => format_types_for_ui(&card.types),
         "tags" if card.tags.is_empty() => dash(),
         "tags" => {
             let icon = |tag: &String| {
@@ -382,7 +415,7 @@ fn cell_text(row: &TableRow, field: &str, filter: &str, core: &Core) -> String {
                 &ResultValue::Float(value),
                 filter,
                 field,
-                Some(core.session.metrics()),
+                Some(metrics),
                 &core.config.settings.result_format,
             )
         }
@@ -502,6 +535,7 @@ enum ColumnEdit {
 
 fn column_menu(
     ui: &mut Ui,
+    view: &str,
     field: &str,
     columns: &[String],
     core: &Core,
@@ -535,10 +569,16 @@ fn column_menu(
         );
     }
     choose(ui, true, "Reset to defaults".into(), ColumnEdit::Reset);
-    ui.menu_button("Add column", |ui| add_menu(ui, columns, core, edit));
+    ui.menu_button("Add column", |ui| add_menu(ui, view, columns, core, edit));
 }
 
-fn add_menu(ui: &mut Ui, columns: &[String], core: &Core, edit: &mut Option<ColumnEdit>) {
+fn add_menu(
+    ui: &mut Ui,
+    view: &str,
+    columns: &[String],
+    core: &Core,
+    edit: &mut Option<ColumnEdit>,
+) {
     if columns.len() >= MAX_COLUMNS {
         ui.label("The table is full.");
         return;
@@ -549,7 +589,17 @@ fn add_menu(ui: &mut Ui, columns: &[String], core: &Core, edit: &mut Option<Colu
         .options
         .iter()
         .map(|(label, id)| (id.as_str(), label.as_str()));
-    for (id, label) in fields.chain(tiers) {
+    // Defaults outside the general list (types, mana value) stay restorable.
+    let own = default_columns(view)
+        .iter()
+        .filter(|id| **id != "name" && lookup(COLUMN_FIELD_LABELS, **id).is_none())
+        .map(|id| (*id, *id));
+    for (id, label) in own.chain(fields).chain(tiers) {
+        let label = if id == label {
+            header_label(id)
+        } else {
+            label.to_owned()
+        };
         if !columns.iter().any(|c| c == id) && ui.button(label).clicked() {
             *edit = Some(ColumnEdit::Add(id.to_owned()));
             ui.close();
@@ -558,7 +608,7 @@ fn add_menu(ui: &mut Ui, columns: &[String], core: &Core, edit: &mut Option<Colu
 }
 
 /// The columns after `edit`; `None` when the edit is not possible.
-fn edited(mut columns: Vec<String>, edit: &ColumnEdit) -> Option<Vec<String>> {
+fn edited(view: &str, mut columns: Vec<String>, edit: &ColumnEdit) -> Option<Vec<String>> {
     match edit {
         ColumnEdit::Add(field) => {
             if columns.len() >= MAX_COLUMNS || columns.contains(field) {
@@ -579,13 +629,13 @@ fn edited(mut columns: Vec<String>, edit: &ColumnEdit) -> Option<Vec<String>> {
                 .filter(|to| *to < columns.len())?;
             columns.swap(from, to);
         }
-        ColumnEdit::Reset => columns = DEFAULT_COLUMNS.map(str::to_owned).into(),
+        ColumnEdit::Reset => columns = strings(default_columns(view)),
     }
     Some(columns)
 }
 
 fn apply_edit(core: &mut Core, view: &str, columns: Vec<String>, edit: ColumnEdit) {
-    let Some(columns) = edited(columns, &edit) else {
+    let Some(columns) = edited(view, columns, &edit) else {
         return;
     };
     let settings = &mut core.config.settings;
@@ -606,10 +656,6 @@ mod tests {
             value,
             ..TableRow::new(Arc::new(Card::named(name)))
         }
-    }
-
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(|v| (*v).to_owned()).collect()
     }
 
     fn order(rows: &[TableRow], column: &[&str], reverse: bool) -> Vec<usize> {
@@ -652,7 +698,7 @@ mod tests {
     #[test]
     fn column_edits() {
         let base = strings(&["name", "value"]);
-        let run = |edit| edited(base.clone(), &edit);
+        let run = |edit| edited("pack_table", base.clone(), &edit);
         assert_eq!(
             run(ColumnEdit::Add("ata".into())).unwrap(),
             ["name", "value", "ata"]
@@ -660,7 +706,11 @@ mod tests {
         assert_eq!(run(ColumnEdit::Add("value".into())), None);
         assert_eq!(run(ColumnEdit::Remove("value".into())).unwrap(), ["name"]);
         assert_eq!(
-            edited(strings(&["name"]), &ColumnEdit::Remove("name".into())),
+            edited(
+                "pack_table",
+                strings(&["name"]),
+                &ColumnEdit::Remove("name".into())
+            ),
             None
         );
         assert_eq!(
@@ -669,5 +719,7 @@ mod tests {
         );
         assert_eq!(run(ColumnEdit::Move("name".into(), -1)), None);
         assert_eq!(run(ColumnEdit::Reset).unwrap(), DEFAULT_COLUMNS);
+        let sealed = edited("sealed_deck_table", base.clone(), &ColumnEdit::Reset);
+        assert_eq!(sealed.unwrap(), SEALED_COLUMNS);
     }
 }

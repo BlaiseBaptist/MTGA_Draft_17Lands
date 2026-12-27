@@ -460,6 +460,7 @@ impl LogReader {
                 history: scanner.draft_history.clone(),
                 picks_by_slot: scanner.picked_cards.clone(),
                 draft_id: scanner.current_draft_id.clone(),
+                transaction_id: scanner.current_transaction_id.clone(),
             },
             players: scanner.number_of_players as i64,
             cards_per_pick: scanner.cards_per_pick() as i64,
