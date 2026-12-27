@@ -1203,4 +1203,42 @@ mod tests {
         assert!(fails(|f| f.end = "2999-01-01".into()).contains("End date"));
         assert!(fails(|f| f.end = "2024-01-01".into()).contains("after"));
     }
+
+    /// Needs the network: `cargo test -p mtga_app live_download -- --ignored`.
+    #[test]
+    #[ignore = "downloads from 17Lands"]
+    fn live_download_saves_a_loadable_dataset() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::new(root.path(), root.path());
+        for folder in [paths.sets_folder(), paths.temp_folder()] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let request = Request {
+            set: SetInfo {
+                arena: vec!["TDM".into()],
+                scryfall: vec!["TDM".into()],
+                seventeenlands: vec!["TDM".into()],
+                set_code: "TDM".into(),
+                ..SetInfo::default()
+            },
+            event: "PremierDraft".into(),
+            group: "All".into(),
+            start: "2025-04-08".into(),
+            end: today(),
+            time_period: time_period_value(TIME_PERIOD_DEFAULT_LABEL).to_owned(),
+            min_games: 500,
+        };
+        let database = std::env::var("MTGA_DATA").unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
+        let reporter = Arc::new(Reporter(tx, egui::Context::default()));
+        let saved = download(paths.clone(), database, &request, &reporter).unwrap();
+        assert!(
+            rx.try_iter()
+                .any(|e| matches!(e, Event::Progress(p) if p > 0.0))
+        );
+        let file = paths.sets_folder().join(&saved.filename);
+        let session = crate::session::Session::load(&file, &paths, None).unwrap();
+        println!("{}: {}", saved.filename, saved.message);
+        assert!(session.draftable_ids().len() > 200);
+    }
 }

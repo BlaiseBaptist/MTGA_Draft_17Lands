@@ -890,6 +890,8 @@ fn color_key_of(entry: &Map<String, Value>) -> Result<Option<String>, SeventeenL
     if truthy(short_name) {
         return match short_name {
             Value::String(text) => Ok(Some(text.clone())),
+            // Summary rows such as "Two-color" carry the number of colors.
+            Value::Number(number) => Ok(Some(number.to_string())),
             other => Err(shape(format!("short_name must be text, got {other}"))),
         };
     }
