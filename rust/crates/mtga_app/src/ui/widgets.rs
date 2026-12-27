@@ -47,16 +47,16 @@ pub fn mana_cost_job(cost: &str, size: f32) -> LayoutJob {
 
 pub fn mana_cost(ui: &mut Ui, cost: &str) {
     if cost.is_empty() {
-        ui.label(RichText::new("—").color(theme::TEXT_MUTED));
+        ui.label(RichText::new("—").color(theme::text_muted()));
     } else {
         ui.label(mana_cost_job(cost, 11.0));
     }
 }
 
-/// A muted one-line note, for areas whose data source is not built yet.
+/// A muted one-line note for an empty area.
 pub fn placeholder(ui: &mut Ui, text: &str) {
     ui.add_space(6.0);
-    ui.label(RichText::new(text).italics().color(theme::TEXT_MUTED));
+    ui.label(RichText::new(text).italics().color(theme::text_muted()));
 }
 
 pub fn section_title(ui: &mut Ui, text: &str) {
@@ -64,17 +64,8 @@ pub fn section_title(ui: &mut Ui, text: &str) {
         RichText::new(text)
             .strong()
             .size(12.0)
-            .color(theme::TEXT_MUTED),
+            .color(theme::text_muted()),
     );
-}
-
-/// `value` as a percentage with one decimal, or an em dash.
-pub fn pct(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"))
-}
-
-pub fn number(value: Option<f64>, decimals: usize) -> String {
-    value.map_or_else(|| "—".to_string(), |v| format!("{v:.decimals$}"))
 }
 
 /// Card hover preview: the image, or its text while the image loads or when it
@@ -100,12 +91,12 @@ pub fn card_preview(ui: &mut Ui, images: &mut ImageCache, card: &Card) {
                 ui.spinner();
                 ui.label(RichText::new(card.name_or_empty()).strong());
             });
-            ui.label(RichText::new("Loading image…").color(theme::TEXT_MUTED));
+            ui.label(RichText::new("Loading image…").color(theme::text_muted()));
         }
         ImageState::Failed => {
             ui.label(RichText::new(card.name_or_empty()).strong());
             ui.label(mana_cost_job(&card.mana_cost, 12.0));
-            ui.label(RichText::new(card.types.join(" ")).color(theme::TEXT_MUTED));
+            ui.label(RichText::new(card.types.join(" ")).color(theme::text_muted()));
             let text = card.rules_text();
             if !text.is_empty() {
                 ui.label(text);

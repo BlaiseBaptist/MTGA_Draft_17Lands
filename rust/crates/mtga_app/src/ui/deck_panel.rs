@@ -10,9 +10,8 @@ use eframe::egui::{self, RichText, Ui};
 use mtga_core::advisor::deck_builder::{DeckSuggestion, suggest_deck};
 use mtga_core::card::Card;
 use mtga_core::card_logic::copy_deck;
-use mtga_core::set_metrics::SetMetrics;
 
-use crate::session::PoolEntry;
+use super::core::Core;
 use crate::theme;
 
 #[derive(PartialEq)]
@@ -50,18 +49,15 @@ pub(super) struct DeckPanel {
 }
 
 impl DeckPanel {
-    pub(super) fn invalidate_dataset(&mut self) {
+    pub(super) fn dataset_changed(&mut self) {
         self.dataset = self.dataset.wrapping_add(1);
         self.suggestions = None;
     }
 
-    pub(super) fn show(
-        &mut self,
-        ui: &mut Ui,
-        pool: &[PoolEntry],
-        metrics: Option<&SetMetrics>,
-        event: &str,
-    ) {
+    pub(super) fn show(&mut self, ui: &mut Ui, core: &mut Core) {
+        let pool = &core.analysis.pool;
+        let metrics = core.session.has_data().then(|| core.session.metrics());
+        let event = core.snapshot.event.as_str();
         let input = Input {
             pool: pool
                 .iter()
@@ -130,12 +126,12 @@ impl DeckPanel {
             .id_salt("deck_suggestion_cards")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.label(RichText::new(&suggestion.breakdown).color(theme::TEXT_MUTED));
+                ui.label(RichText::new(&suggestion.breakdown).color(theme::text_muted()));
                 for card in &suggestion.deck_cards {
                     ui.horizontal(|ui| {
                         ui.monospace(format!("{:>2}", card.count_or_one()));
                         ui.label(card.name_or_empty());
-                        ui.label(RichText::new(&card.mana_cost).color(theme::TEXT_MUTED));
+                        ui.label(RichText::new(&card.mana_cost).color(theme::text_muted()));
                     });
                 }
             });

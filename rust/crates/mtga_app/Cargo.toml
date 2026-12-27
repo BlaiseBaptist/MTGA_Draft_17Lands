@@ -14,7 +14,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 ureq = { version = "3" }
 indexmap.workspace = true
 log = "0.4"
+rfd = "0.18"
+open = "5"
+chrono = "0.4"
+serde_json.workspace = true
+tempfile = "3.27.0"
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
-serde_json.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }

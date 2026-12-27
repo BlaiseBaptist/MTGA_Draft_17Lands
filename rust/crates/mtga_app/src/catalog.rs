@@ -7,6 +7,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
+use mtga_core::dataset_selection::{EventSource, select_event_dataset};
+
+use crate::draft::DraftSnapshot;
+
 /// One dataset file with the parts of its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DatasetFile {
@@ -41,6 +46,20 @@ pub fn parse_dataset_filename(file_name: &str) -> Option<(String, String, String
         None => (parts[1..].join("_"), String::new()),
     };
     Some((parts[0].to_string(), event, users))
+}
+
+/// The catalog entry for one file. A file outside the naming scheme (a demo
+/// file, say) is listed under its own name.
+pub fn describe(path: &Path) -> Option<DatasetFile> {
+    let name = path.file_name()?.to_string_lossy();
+    let (set, event, users) = parse_dataset_filename(&name)
+        .unwrap_or_else(|| (name.to_string(), "Demo".to_owned(), String::new()));
+    Some(DatasetFile {
+        path: path.to_path_buf(),
+        set,
+        event,
+        users,
+    })
 }
 
 /// All dataset files directly inside `dir`, sorted by set, event, users.
@@ -81,6 +100,47 @@ pub fn choose<'a>(
         .find(|f| f.set == set && f.event == event && f.users == users)
         .or_else(|| files.iter().find(|f| in_set(f) && f.event == event))
         .or_else(|| files.iter().find(in_set))
+}
+
+/// The dataset for the snapshot's event, `None` when there is none on disk.
+/// Statistics of another format are never substituted. `preferred` is the file
+/// name to favor among equals (the one used last).
+pub fn for_event(
+    files: &[DatasetFile],
+    snapshot: &DraftSnapshot,
+    preferred: &str,
+) -> Option<PathBuf> {
+    select_event_dataset(&Available(files, snapshot), None, None, None, preferred)
+        .map(PathBuf::from)
+}
+
+struct Available<'a>(&'a [DatasetFile], &'a DraftSnapshot);
+
+impl EventSource for Available<'_> {
+    fn current_limited_event(&self) -> (String, String) {
+        (self.1.set.clone(), self.1.event.clone())
+    }
+
+    fn data_sources(&self) -> IndexMap<String, String> {
+        self.0
+            .iter()
+            .map(|file| {
+                let users = if file.users.is_empty() {
+                    "All"
+                } else {
+                    &file.users
+                };
+                (
+                    format!("[{}] {} ({users})", file.set, file.event),
+                    file.path.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn draft_type(&self) -> i32 {
+        self.1.draft_type
+    }
 }
 
 #[cfg(test)]
@@ -149,6 +209,32 @@ mod tests {
             Some("BLB PremierDraft All".into())
         );
         assert_eq!(pick("XXX", "PremierDraft", "All"), None);
+    }
+
+    #[test]
+    fn event_dataset_matches_the_format_and_prefers_the_last_used() {
+        let files: Vec<DatasetFile> = [
+            ("BLB", "PremierDraft", "All"),
+            ("BLB", "PremierDraft", "Top"),
+            ("EOE", "QuickDraft", "All"),
+        ]
+        .map(|(set, event, users)| file(set, event, users))
+        .into();
+        let pick = |set: &str, event: &str, preferred: &str| {
+            let snapshot = DraftSnapshot {
+                set: set.into(),
+                event: event.into(),
+                ..DraftSnapshot::default()
+            };
+            for_event(&files, &snapshot, preferred).map(|p| p.to_string_lossy().into_owned())
+        };
+        let all = "BLB_PremierDraft_All_Data.json";
+        let top = "BLB_PremierDraft_Top_Data.json";
+        assert_eq!(pick("BLB", "PremierDraft", "").as_deref(), Some(all));
+        assert_eq!(pick("BLB", "PremierDraft", top).as_deref(), Some(top));
+        assert_eq!(pick("BLB", "QuickDraft", ""), None);
+        assert!(pick("EOE", "BotDraft", "").is_some(), "BotDraft uses Quick");
+        assert_eq!(pick("", "", ""), None);
     }
 
     #[test]

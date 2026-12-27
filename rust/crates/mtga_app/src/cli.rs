@@ -1,37 +1,37 @@
-//! Command line for the waiting, demo, and live log modes.
+//! Command line. Without options the app watches the Arena log.
 
 use std::path::PathBuf;
 
 use crate::draft::PACK_SIZE;
 
 pub const USAGE: &str = "\
-Usage: mtga_app [options]
+Usage: mtga-draft-tool [options]
 
 Options:
-  --demo <dataset.json>  Run a demo draft over this dataset file (random packs)
-  --log <Player.log>     Watch an Arena log without writing to it; requires
-                         --state-dir and cannot be combined with --demo
-  --state-dir <DIR>      Separate scratch/data folder for Rust live draft state
-  --overlay             Use the compact draft view and a distinct Wayland app ID
-  --pool <N>             Cards already picked when the demo starts (default 6)
-  --seed <N>             Seed for the demo's random packs (default: from the clock)
-  --sets-dir <DIR>       Read-only folder with existing dataset files (default: the demo
-                         file's folder, or no local data)
-  --managed-sets-dir <DIR>
-                         Separate Rust-managed destination for explicit dataset syncs
-  -h, --help             Show this help";
+  -f, --file <Player.log>  Arena log to read (default: found automatically)
+  -d, --data <MTGA_Data>   Arena's data folder (default: read from the log)
+  --data-dir <DIR>         Settings and datasets folder (default: mtga-draft-tool
+                           beside the Python app's folder; also MTGA_DRAFT_TOOL_DIR)
+  --offline                Start without any network access; downloads you ask
+                           for in the window still work
+  --overlay                Start in Mini Mode, with its own Wayland app ID
+  --demo <dataset.json>    Practice draft over this dataset file (random packs)
+  --pool <N>               Cards already picked when the demo starts (default 6)
+  --seed <N>               Seed for the demo's random packs (default: the clock)
+  --version                Print the version and exit
+  -h, --help               Show this help";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Args {
-    pub demo: Option<PathBuf>,
-    pub log: Option<PathBuf>,
-    pub state_dir: Option<PathBuf>,
+    pub file: Option<PathBuf>,
+    pub data: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub offline: bool,
     pub overlay: bool,
+    pub demo: Option<PathBuf>,
     pub pool: Option<usize>,
     pub seed: Option<u64>,
-    pub sets_dir: Option<PathBuf>,
-    /// Explicit Rust-owned destination for desktop dataset syncs.
-    pub managed_sets_dir: Option<PathBuf>,
+    pub version: bool,
     pub help: bool,
 }
 
@@ -43,50 +43,31 @@ impl Args {
         let mut parsed = Self::default();
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
-            let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+            let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
             match arg.as_str() {
-                "--demo" => parsed.demo = Some(value("--demo")?.into()),
-                "--log" => parsed.log = Some(value("--log")?.into()),
-                "--state-dir" => parsed.state_dir = Some(value("--state-dir")?.into()),
+                "-f" | "--file" => parsed.file = Some(value()?.into()),
+                "-d" | "--data" => parsed.data = Some(value()?.into()),
+                "--data-dir" => parsed.data_dir = Some(value()?.into()),
+                "--offline" => parsed.offline = true,
                 "--overlay" => parsed.overlay = true,
-                "--sets-dir" => parsed.sets_dir = Some(value("--sets-dir")?.into()),
-                "--managed-sets-dir" => {
-                    parsed.managed_sets_dir = Some(value("--managed-sets-dir")?.into())
-                }
+                "--demo" => parsed.demo = Some(value()?.into()),
                 "--pool" => {
-                    let n: usize = value("--pool")?
-                        .parse()
-                        .map_err(|_| "--pool needs a number".to_string())?;
+                    let n: usize = value()?.parse().map_err(|_| "--pool needs a number")?;
                     parsed.pool = Some(n.min(PACK_SIZE * 3));
                 }
                 "--seed" => {
-                    parsed.seed = Some(
-                        value("--seed")?
-                            .parse()
-                            .map_err(|_| "--seed needs a number".to_string())?,
-                    );
+                    parsed.seed = Some(value()?.parse().map_err(|_| "--seed needs a number")?);
                 }
+                "--version" => parsed.version = true,
                 "-h" | "--help" => parsed.help = true,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
-        if !parsed.help {
-            if parsed.log.is_some() {
-                if parsed.demo.is_some() || parsed.pool.is_some() || parsed.seed.is_some() {
-                    return Err("--log cannot be combined with demo options".into());
-                }
-                if parsed.state_dir.is_none() {
-                    return Err("--log requires a separate --state-dir".into());
-                }
-                if parsed.managed_sets_dir.is_some() {
-                    return Err("--managed-sets-dir is unavailable in live-log mode".into());
-                }
-            } else if parsed.state_dir.is_some() {
-                return Err("--state-dir is only used with --log".into());
-            }
+        if parsed.demo.is_none() && (parsed.pool.is_some() || parsed.seed.is_some()) {
+            return Err("--pool and --seed need --demo".into());
         }
-        if parsed.sets_dir.is_some() && parsed.sets_dir == parsed.managed_sets_dir {
-            return Err("--managed-sets-dir must differ from the read-only --sets-dir".into());
+        if parsed.demo.is_some() && parsed.file.is_some() {
+            return Err("--file cannot be combined with --demo".into());
         }
         Ok(parsed)
     }
@@ -114,46 +95,20 @@ mod tests {
     }
 
     #[test]
+    fn python_short_options() {
+        let args = parse(&["-f", "Player.log", "-d", "MTGA_Data", "--offline"]).unwrap();
+        assert_eq!(args.file, Some("Player.log".into()));
+        assert_eq!(args.data, Some("MTGA_Data".into()));
+        assert!(args.offline);
+    }
+
+    #[test]
     fn errors() {
         assert!(parse(&["--demo"]).is_err());
-        assert!(parse(&["--pool", "x"]).is_err());
+        assert!(parse(&["--demo", "a", "--pool", "x"]).is_err());
+        assert!(parse(&["--pool", "3"]).is_err());
+        assert!(parse(&["--demo", "a", "--file", "b"]).is_err());
         assert!(parse(&["--nope"]).is_err());
         assert!(parse(&["--help"]).unwrap().help);
-    }
-
-    #[test]
-    fn managed_destination_is_explicit_and_separate_from_input() {
-        let args = parse(&["--managed-sets-dir", "rust-sets"]).unwrap();
-        assert_eq!(args.managed_sets_dir, Some("rust-sets".into()));
-        assert!(parse(&["--sets-dir", "sets", "--managed-sets-dir", "sets"]).is_err());
-    }
-
-    #[test]
-    fn live_mode_requires_separate_state_and_rejects_demo_options() {
-        assert!(parse(&["--log", "Player.log"]).is_err());
-        assert!(parse(&["--state-dir", "rust-state"]).is_err());
-        assert!(
-            parse(&[
-                "--log",
-                "a",
-                "--state-dir",
-                "b",
-                "--managed-sets-dir",
-                "sets"
-            ])
-            .is_err()
-        );
-        assert!(parse(&["--log", "a", "--state-dir", "b", "--demo", "c"]).is_err());
-        let args = parse(&[
-            "--log",
-            "Player.log",
-            "--state-dir",
-            "rust-state",
-            "--overlay",
-        ])
-        .unwrap();
-        assert_eq!(args.log, Some("Player.log".into()));
-        assert_eq!(args.state_dir, Some("rust-state".into()));
-        assert!(args.overlay);
     }
 }

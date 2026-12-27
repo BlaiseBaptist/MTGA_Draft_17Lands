@@ -50,7 +50,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::card::Card;
 use crate::constants::{
@@ -1677,16 +1677,6 @@ impl ArenaScanner {
         self.tier_folder.retrieve_data(&event_set).0
     }
 
-    /// Python `_has_win_rate`.
-    fn has_win_rate(value: &Value) -> bool {
-        match value {
-            Value::Number(n) => n.as_f64().is_some_and(|f| f > 0.0),
-            Value::Bool(b) => *b,
-            Value::String(s) => s.trim().parse::<f64>().is_ok_and(|f| f > 0.0),
-            _ => false,
-        }
-    }
-
     /// Python `retrieve_color_win_rate`: UI label to deck-filter key.
     pub fn retrieve_color_win_rate(&self, label_type: &str) -> IndexMap<String, String> {
         self.color_win_rate_for(DECK_FILTERS, label_type)
@@ -1699,101 +1689,93 @@ impl ArenaScanner {
         deck_filters: &[&str],
         label_type: &str,
     ) -> IndexMap<String, String> {
-        let ratings = self.set_data.get_color_ratings();
-        let mut deck_colors: IndexMap<String, String> = IndexMap::new();
-        for filter_key in deck_filters {
-            let std_key = normalize_color_string(filter_key);
-            let mut display_label = std_key.clone();
-            if label_type == constants::DECK_FILTER_FORMAT_NAMES
-                && let Some(name) = lookup(COLOR_NAMES_DICT, std_key.as_str())
-            {
-                display_label = name.to_string();
-            }
-            let rating = ratings.get(&std_key);
-            if *filter_key == constants::FILTER_OPTION_AUTO
-                || *filter_key == constants::FILTER_OPTION_ALL_DECKS
-            {
-                if let Some(rating) = rating {
-                    display_label = format!("{display_label} ({}%)", py_str(rating));
-                }
-                deck_colors.insert((*filter_key).to_string(), display_label);
-            } else if let Some(rating) = rating
-                && Self::has_win_rate(rating)
-            {
-                // Pairs the dataset lists at 0.0% have no games behind them;
-                // offering them only produces a table of "-".
-                deck_colors.insert(
-                    (*filter_key).to_string(),
-                    format!("{display_label} ({}%)", py_str(rating)),
-                );
-            }
+        color_win_rates(self.set_data.get_color_ratings(), deck_filters, label_type)
+    }
+
+    /// Slot of the current pick in the per-pack lists, `None` before a draft.
+    fn current_slot(&self) -> Option<usize> {
+        (self.current_pick != 0)
+            .then(|| (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize)
+    }
+
+    /// Ids picked from the current pack so far.
+    pub fn current_picked_ids(&self) -> Vec<String> {
+        self.current_slot()
+            .and_then(|slot| self.picked_cards.get(slot))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Ids seen in the current pack at its first pick and gone since.
+    pub fn current_missing_ids(&self) -> Vec<String> {
+        let slot = (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize;
+        match (self.initial_pack.get(slot), self.pack_cards.get(slot)) {
+            (Some(initial), Some(now)) => initial
+                .iter()
+                .filter(|id| !now.contains(id))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         }
-        deck_colors.into_iter().map(|(k, v)| (v, k)).collect()
+    }
+
+    /// The other packs that still come back: the pick they return at, and the
+    /// ids left in them after our own picks.
+    pub fn returning_packs(&self) -> Vec<(i64, Vec<String>)> {
+        let Some(current_slot) = self.current_slot() else {
+            return Vec::new();
+        };
+        let rotation_size = self.expected_players() as i64;
+        self.initial_pack
+            .iter()
+            .enumerate()
+            .filter(|(slot, pack)| *slot != current_slot && !pack.is_empty())
+            // A pack from slot i wheels back at pick (i+1) + rotation_size.
+            .map(|(slot, pack)| (slot, slot as i64 + 1 + rotation_size, pack))
+            .filter(|(_, return_pick, _)| *return_pick > self.current_pick)
+            .map(|(slot, return_pick, pack)| {
+                let picked: &[String] = self.picked_cards.get(slot).map_or(&[], Vec::as_slice);
+                let left = pack
+                    .iter()
+                    .filter(|id| !picked.contains(id))
+                    .cloned()
+                    .collect();
+                (return_pick, left)
+            })
+            .collect()
     }
 
     pub fn retrieve_current_picked_cards(&mut self) -> Vec<Arc<Card>> {
-        if self.current_pick == 0 {
-            return Vec::new();
-        }
-        let pack_index =
-            (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize;
-        match self.picked_cards.get(pack_index).cloned() {
-            Some(ids) => self.set_data.get_data_by_id(&ids),
-            None => Vec::new(),
-        }
+        let ids = self.current_picked_ids();
+        self.set_data.get_data_by_id(&ids)
     }
 
     pub fn retrieve_current_missing_cards(&mut self) -> Vec<Arc<Card>> {
-        let pack_index =
-            (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize;
-        if pack_index < self.pack_cards.len() && pack_index < self.initial_pack.len() {
-            let card_list: Vec<String> = self.initial_pack[pack_index]
-                .iter()
-                .filter(|x| !self.pack_cards[pack_index].contains(x))
-                .cloned()
-                .collect();
-            return self.set_data.get_data_by_id(&card_list);
-        }
-        Vec::new()
+        let ids = self.current_missing_ids();
+        self.set_data.get_data_by_id(&ids)
     }
 
     /// Python `retrieve_current_pack_cards`: the current pack, each card with a
     /// `returnable_at` list (the picks at which it may wheel back).
     pub fn retrieve_current_pack_cards(&mut self) -> Vec<Card> {
-        if self.current_pick == 0 {
-            return Vec::new();
-        }
-        let expected_players = self.expected_players();
-        let pack_index = (self.current_pick - 1).rem_euclid(expected_players as i64) as usize;
-        let Some(pack_ids) = self.pack_cards.get(pack_index).cloned() else {
+        let Some(pack_ids) = self
+            .current_slot()
+            .and_then(|slot| self.pack_cards.get(slot))
+            .cloned()
+        else {
             return Vec::new();
         };
         let raw_cards = self.set_data.get_data_by_id(&pack_ids);
 
         // WHEEL PREDICTION: cross-reference initial_pack slots to see which
         // cards might come back.
-        let rotation_size = expected_players as i64;
         let mut returnable_picks_by_name: HashMap<String, Vec<i64>> = HashMap::new();
-        for i in 0..self.initial_pack.len() {
-            if i == pack_index || self.initial_pack[i].is_empty() {
-                continue;
-            }
-            // A pack from slot i wheels back at pick (i+1) + rotation_size.
-            let return_pick = (i as i64 + 1) + rotation_size;
-            if return_pick > self.current_pick {
-                let picked_from_slot: &[String] =
-                    self.picked_cards.get(i).map_or(&[], Vec::as_slice);
-                let remaining_ids: Vec<String> = self.initial_pack[i]
-                    .iter()
-                    .filter(|cid| !picked_from_slot.contains(cid))
-                    .cloned()
-                    .collect();
-                for name in self.set_data.get_names_by_id(&remaining_ids) {
-                    returnable_picks_by_name
-                        .entry(name)
-                        .or_default()
-                        .push(return_pick);
-                }
+        for (return_pick, ids) in self.returning_packs() {
+            for name in self.set_data.get_names_by_id(&ids) {
+                returnable_picks_by_name
+                    .entry(name)
+                    .or_default()
+                    .push(return_pick);
             }
         }
 
@@ -1858,6 +1840,54 @@ impl ArenaScanner {
     pub fn retrieve_draft_history(&self) -> &[HistoryEntry] {
         &self.draft_history
     }
+}
+
+/// Python `_has_win_rate`.
+fn has_win_rate(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|f| f > 0.0),
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim().parse::<f64>().is_ok_and(|f| f > 0.0),
+        _ => false,
+    }
+}
+
+/// The body of [`ArenaScanner::retrieve_color_win_rate`] over any dataset's
+/// color ratings, for callers whose dataset is not the scanner's.
+pub fn color_win_rates(
+    ratings: &Map<String, Value>,
+    deck_filters: &[&str],
+    label_type: &str,
+) -> IndexMap<String, String> {
+    let mut deck_colors: IndexMap<String, String> = IndexMap::new();
+    for filter_key in deck_filters {
+        let std_key = normalize_color_string(filter_key);
+        let mut display_label = std_key.clone();
+        if label_type == constants::DECK_FILTER_FORMAT_NAMES
+            && let Some(name) = lookup(COLOR_NAMES_DICT, std_key.as_str())
+        {
+            display_label = name.to_string();
+        }
+        let rating = ratings.get(&std_key);
+        if *filter_key == constants::FILTER_OPTION_AUTO
+            || *filter_key == constants::FILTER_OPTION_ALL_DECKS
+        {
+            if let Some(rating) = rating {
+                display_label = format!("{display_label} ({}%)", py_str(rating));
+            }
+            deck_colors.insert((*filter_key).to_string(), display_label);
+        } else if let Some(rating) = rating
+            && has_win_rate(rating)
+        {
+            // Pairs the dataset lists at 0.0% have no games behind them;
+            // offering them only produces a table of "-".
+            deck_colors.insert(
+                (*filter_key).to_string(),
+                format!("{display_label} ({}%)", py_str(rating)),
+            );
+        }
+    }
+    deck_colors.into_iter().map(|(k, v)| (v, k)).collect()
 }
 
 fn none_data_sources() -> IndexMap<String, String> {

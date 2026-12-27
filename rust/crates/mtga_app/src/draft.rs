@@ -1,9 +1,10 @@
 //! Where the draft comes from.
 //!
-//! The UI only sees a [`DraftSnapshot`] (arena or dataset ids, no card data), so
-//! the log scanner can implement [`DraftSource`] later without touching the UI
-//! or the data layer. [`DemoDraft`] is the stand-in: it deals random packs from
-//! a dataset and lets the user take picks.
+//! The UI only sees a [`DraftSnapshot`] (arena or dataset ids, no card data).
+//! The log worker in `live` produces them from Arena; [`DemoDraft`] deals
+//! random packs from a dataset and lets the user take picks.
+
+use mtga_core::log_scanner::HistoryEntry;
 
 /// Where the draft stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,8 +20,12 @@ pub enum DraftStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DraftSnapshot {
     pub status: DraftStatus,
-    /// Event name as the log gives it, e.g. `PremierDraft`.
+    /// Set code of the event, `""` when unknown.
+    pub set: String,
+    /// Event format as datasets name it, e.g. `PremierDraft`.
     pub event: String,
+    /// One of the `LIMITED_TYPE_*` constants (0 when unknown).
+    pub draft_type: i32,
     /// 1-based; 0 while waiting (Python's `pk`).
     pub pack_number: i64,
     /// 1-based pick inside the pack (Python's `pi`).
@@ -29,49 +34,17 @@ pub struct DraftSnapshot {
     pub pack: Vec<String>,
     /// Ids of the cards picked so far, one entry per copy.
     pub pool: Vec<String>,
-}
-
-/// A producer of draft snapshots. The UI polls it once per frame.
-pub trait DraftSource {
-    /// A new snapshot when something changed since the last call.
-    fn poll(&mut self) -> Option<DraftSnapshot>;
-
-    /// Short description for the status bar, e.g. `Demo draft` or the log path.
-    fn describe(&self) -> String;
-
-    /// Take `card_id` from the current pack. Only the demo can do this; a log
-    /// source reports picks, it does not make them.
-    fn pick(&mut self, _card_id: &str) -> bool {
-        false
-    }
-
-    /// Whether [`DraftSource::pick`] and [`DraftSource::restart`] do anything.
-    fn interactive(&self) -> bool {
-        false
-    }
-
-    /// Start a new draft (demo only).
-    fn restart(&mut self) {}
-}
-
-/// The source used when no log scanner is plugged in and no demo was asked for.
-#[derive(Debug, Default)]
-pub struct WaitingSource {
-    sent: bool,
-}
-
-impl DraftSource for WaitingSource {
-    fn poll(&mut self) -> Option<DraftSnapshot> {
-        if self.sent {
-            return None;
-        }
-        self.sent = true;
-        Some(DraftSnapshot::default())
-    }
-
-    fn describe(&self) -> String {
-        "No draft source".to_string()
-    }
+    /// Ids seen in this pack at its first pick and gone now.
+    pub missing: Vec<String>,
+    /// Ids already picked from this pack.
+    pub picked: Vec<String>,
+    /// Packs still to come back: the pick they return at, and their cards.
+    pub returning: Vec<(i64, Vec<String>)>,
+    /// Every pack seen, for signals and exports.
+    pub history: Vec<HistoryEntry>,
+    /// Our picks by pack slot, for exports.
+    pub picks_by_slot: Vec<Vec<String>>,
+    pub draft_id: String,
 }
 
 /// SplitMix64: enough randomness for dealing demo packs, no dependency.
@@ -150,8 +123,8 @@ impl DemoDraft {
                 event: self.event.clone(),
                 pack_number: PACKS,
                 pick_number: per_pack as i64,
-                pack: Vec::new(),
                 pool,
+                ..DraftSnapshot::default()
             };
         } else {
             let pick_index = picks_made % per_pack;
@@ -163,14 +136,16 @@ impl DemoDraft {
                 pick_number: pick_index as i64 + 1,
                 pack,
                 pool,
+                ..DraftSnapshot::default()
             };
         }
         self.dirty = true;
     }
 }
 
-impl DraftSource for DemoDraft {
-    fn poll(&mut self) -> Option<DraftSnapshot> {
+impl DemoDraft {
+    /// A new snapshot when something changed since the last call.
+    pub fn poll(&mut self) -> Option<DraftSnapshot> {
         if std::mem::take(&mut self.dirty) {
             Some(self.snapshot.clone())
         } else {
@@ -178,11 +153,8 @@ impl DraftSource for DemoDraft {
         }
     }
 
-    fn describe(&self) -> String {
-        "Demo draft (random packs)".to_string()
-    }
-
-    fn pick(&mut self, card_id: &str) -> bool {
+    /// Take `card_id` from the current pack.
+    pub fn pick(&mut self, card_id: &str) -> bool {
         if self.snapshot.status != DraftStatus::Drafting
             || !self.snapshot.pack.iter().any(|id| id == card_id)
         {
@@ -195,11 +167,8 @@ impl DraftSource for DemoDraft {
         true
     }
 
-    fn interactive(&self) -> bool {
-        true
-    }
-
-    fn restart(&mut self) {
+    /// Start a new draft.
+    pub fn restart(&mut self) {
         let start = self.start_pool.min(PACK_SIZE * PACKS as usize);
         let pool = self.deal(start, &[]);
         self.set_position(start, pool);
@@ -290,13 +259,5 @@ mod tests {
         demo.restart();
         let snap = demo.poll().unwrap();
         assert_eq!(snap.pool.len(), 4);
-    }
-
-    #[test]
-    fn waiting_source_reports_once() {
-        let mut source = WaitingSource::default();
-        assert_eq!(source.poll().unwrap().status, DraftStatus::Waiting);
-        assert!(source.poll().is_none());
-        assert!(!source.interactive());
     }
 }
