@@ -10,7 +10,7 @@ publish.workspace = true
 mtga_core = { path = "../mtga_core" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = { version = "3" }
 indexmap.workspace = true
 log = "0.4"

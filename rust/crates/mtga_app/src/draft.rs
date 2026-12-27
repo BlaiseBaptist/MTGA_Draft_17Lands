@@ -45,6 +45,8 @@ pub struct DraftSnapshot {
     /// Our picks by pack slot, for exports.
     pub picks_by_slot: Vec<Vec<String>>,
     pub draft_id: String,
+    /// Arena's event entry; the only id a Sealed event has.
+    pub transaction_id: String,
 }
 
 /// SplitMix64: enough randomness for dealing demo packs, no dependency.
