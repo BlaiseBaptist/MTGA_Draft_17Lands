@@ -20,6 +20,8 @@ mod sealed;
 mod settings;
 mod sidebar;
 mod tabs;
+#[cfg(test)]
+mod tests;
 mod tier_lists;
 mod top_bar;
 mod widgets;

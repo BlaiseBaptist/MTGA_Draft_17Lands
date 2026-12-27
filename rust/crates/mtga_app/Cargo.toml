@@ -22,4 +22,5 @@ tempfile = "3.27.0"
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 
 [dev-dependencies]
+egui_kittest = { version = "0.38", default-features = false, features = ["eframe"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
