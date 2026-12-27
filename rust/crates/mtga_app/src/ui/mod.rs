@@ -11,6 +11,7 @@ mod core;
 mod custom_deck;
 mod datasets;
 mod deck_panel;
+mod deck_view;
 mod dialogs;
 mod menu;
 mod overlay;

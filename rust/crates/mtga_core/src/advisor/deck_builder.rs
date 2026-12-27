@@ -140,6 +140,66 @@ pub fn swap_one(
     )
 }
 
+/// What [`optimize_deck`] settled on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OptimizedDeck {
+    pub deck: Vec<Card>,
+    pub sideboard: Vec<Card>,
+    pub note: String,
+}
+
+/// Python: `optimize_deck(base_deck, base_sb, archetype_key, colors)`. Swaps
+/// the lowest-rated spell for the best castable sideboard spell if that one
+/// rates strictly higher. Python also simulates the result for display; here
+/// the caller does, so this stays cheap enough for a UI thread.
+pub fn optimize_deck(
+    base_deck: &[Card],
+    base_sb: &[Card],
+    archetype_key: &str,
+    colors: &[String],
+) -> Result<OptimizedDeck, String> {
+    let total: i64 = base_deck.iter().map(Card::count_or_one).sum();
+    if total != 40 {
+        return Err(format!(
+            "Deck must be exactly 40 cards to optimize (currently {total})."
+        ));
+    }
+    let rating = |card: &Card| match gihwr(card, archetype_key) {
+        0.0 => gihwr(card, "All Decks"),
+        rating => rating,
+    };
+    let worst = base_deck
+        .iter()
+        .filter(|card| !is_land(card) && rating(card) > 0.0)
+        .min_by(|a, b| rating(a).total_cmp(&rating(b)));
+    // Reversed: like Python's `max`, ties go to the first card.
+    let best = base_sb
+        .iter()
+        .rev()
+        .filter(|card| !is_land(card) && is_castable(card, colors, true))
+        .max_by(|a, b| rating(a).total_cmp(&rating(b)));
+    let unchanged = |note: &str| OptimizedDeck {
+        deck: base_deck.to_vec(),
+        sideboard: base_sb.to_vec(),
+        note: note.to_owned(),
+    };
+    Ok(match (worst, best) {
+        (Some(worst), Some(best)) if worst.name != best.name && rating(best) > rating(worst) => {
+            let (deck, sideboard) = swap_one(base_deck, base_sb, worst, best);
+            let (cut, added) = (worst.name_or_empty(), best.name_or_empty());
+            OptimizedDeck {
+                deck,
+                sideboard,
+                note: format!("Optimized: Power Up (-{cut}, +{added})"),
+            }
+        }
+        (Some(_), _) => {
+            unchanged("Optimized: no castable sideboard spell rates higher than your weakest")
+        }
+        (None, _) => unchanged("Optimized: no main-deck spell has a win rate to compare"),
+    })
+}
+
 /// Python: `build_variant_consistency(pool, colors, metrics, tier_data=None)`.
 pub fn build_variant_consistency(
     pool: &[Card],
@@ -351,7 +411,8 @@ pub struct DeckSuggestion {
     pub stats: Option<SimulationResult>,
 }
 
-fn active_deck_colors(pips: &BTreeMap<char, i64>) -> Vec<String> {
+/// Python: `active_deck_colors(pips)`. Colors with demand, most pips first.
+pub fn active_deck_colors(pips: &BTreeMap<char, i64>) -> Vec<String> {
     let mut colors: Vec<_> = constants::CARD_COLORS
         .iter()
         .filter(|color| {
@@ -725,6 +786,67 @@ mod tests {
         assert_eq!(sideboard[0].count_or_one(), 1);
         assert_eq!(a.count_or_one(), 2);
     }
+    /// tests/test_card_logic_optimizer.py `base_deck_and_sb`.
+    fn optimizer_deck() -> Vec<Card> {
+        let mut deck: Vec<Card> = (0..17)
+            .map(|n| card(&format!("Forest {n}"), true, "G", 0.0))
+            .collect();
+        deck.extend((0..22).map(|n| card(&format!("Bear {n}"), false, "G", 55.0)));
+        deck.push(card("Clunky Behemoth", false, "G", 51.0));
+        deck
+    }
+
+    #[test]
+    fn optimize_deck_swaps_worst_spell_for_best_sideboard_spell() {
+        let sideboard = [card("Premium 2-Drop", false, "G", 60.0)];
+        let best = optimize_deck(&optimizer_deck(), &sideboard, "G", &["G".into()]).unwrap();
+        assert_eq!(best.deck.iter().map(Card::count_or_one).sum::<i64>(), 40);
+        assert!(
+            best.deck
+                .iter()
+                .any(|c| c.name_or_empty() == "Premium 2-Drop")
+        );
+        assert_eq!(best.sideboard.len(), 1);
+        assert_eq!(best.sideboard[0].name_or_empty(), "Clunky Behemoth");
+        assert_eq!(
+            best.note,
+            "Optimized: Power Up (-Clunky Behemoth, +Premium 2-Drop)"
+        );
+    }
+
+    #[test]
+    fn optimize_deck_rates_by_archetype_then_all_decks() {
+        let mut deck = optimizer_deck();
+        let weak = DeckColorStats {
+            gihwr: Some(45.0),
+            ..Default::default()
+        };
+        deck[17 + 3].deck_colors.insert("G".into(), weak);
+        let sideboard = [card("Premium 2-Drop", false, "G", 60.0)];
+        let best = optimize_deck(&deck, &sideboard, "G", &["G".into()]).unwrap();
+        assert_eq!(best.note, "Optimized: Power Up (-Bear 3, +Premium 2-Drop)");
+    }
+
+    /// Also covers `..._keeps_deck_when_best_sideboard_spell_rates_no_higher`.
+    #[test]
+    fn optimize_deck_skips_uncastable_land_and_weaker_sideboard_cards() {
+        let deck = optimizer_deck();
+        let sideboard = [
+            card("Off-Color Bomb", false, "R", 70.0),
+            card("Utility Land", true, "", 65.0),
+            card("Tie", false, "G", 51.0),
+        ];
+        let best = optimize_deck(&deck, &sideboard, "G", &["G".into()]).unwrap();
+        assert_eq!(best.deck, deck);
+        assert_eq!(best.sideboard, sideboard);
+        assert!(
+            best.note
+                .contains("no castable sideboard spell rates higher")
+        );
+        let error = optimize_deck(&deck[1..], &sideboard, "G", &["G".into()]).unwrap_err();
+        assert!(error.contains("currently 39"));
+    }
+
     #[test]
     fn consistency_builds_forty_cards_and_keeps_best_spells() {
         let mut pool: Vec<Card> = (0..24)

@@ -171,11 +171,15 @@ impl<'a> Table<'a> {
             Sense::click()
         };
 
+        // Selectable text would take clicks and drags away from the rows.
+        ui.style_mut().interaction.selectable_labels = false;
         let mut table = TableBuilder::new(ui)
             .id_salt(self.view)
             .striped(true)
             .sense(sense)
             .auto_shrink([false, false])
+            // The default of 200 pushes small panels open.
+            .min_scrolled_height(0.0)
             .cell_layout(Layout::left_to_right(Align::Center));
         for field in &columns {
             table = table.column(match field.as_str() {
