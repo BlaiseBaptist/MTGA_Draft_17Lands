@@ -10,7 +10,6 @@ use std::sync::{
 use eframe::egui::{self, Align, Layout, RichText, Ui};
 use mtga_core::advisor::deck_builder::{DeckSuggestion, select_safe_deck_index, suggest_deck};
 use mtga_core::card::Card;
-use mtga_core::card_logic::TierData;
 use mtga_core::utils::normalize_color_string;
 
 use super::card_table::{Table, TableRow};
@@ -32,7 +31,6 @@ struct Input {
     pool: Vec<(Arc<Card>, usize)>,
     event: String,
     dataset: u64,
-    tiers: Arc<TierData>,
 }
 
 impl PartialEq for Input {
@@ -40,7 +38,6 @@ impl PartialEq for Input {
     fn eq(&self, other: &Self) -> bool {
         self.dataset == other.dataset
             && self.event == other.event
-            && (Arc::ptr_eq(&self.tiers, &other.tiers) || self.tiers == other.tiers)
             && self.pool.len() == other.pool.len()
             && self
                 .pool
@@ -121,7 +118,6 @@ pub(super) struct DeckPanel {
     pending: Option<Pending>,
     view: View,
     dataset: u64,
-    tiers: Arc<TierData>,
     section: Section,
     copy: CopyButton,
 }
@@ -133,15 +129,11 @@ impl DeckPanel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, core: &mut Core) {
-        if *self.tiers != core.tiers.grades {
-            self.tiers = Arc::new(core.tiers.grades.clone());
-        }
         let pool = core.analysis.pool.iter();
         let input = Input {
             pool: pool.map(|e| (Arc::clone(&e.card), e.count)).collect(),
             event: core.snapshot.event.clone(),
             dataset: self.dataset,
-            tiers: Arc::clone(&self.tiers),
         };
         self.poll(&input);
 
@@ -180,8 +172,8 @@ impl DeckPanel {
         let (tx, result) = mpsc::channel();
         let (job, metrics, ctx) = (input.clone(), core.session.metrics().clone(), ctx.clone());
         std::thread::spawn(move || {
-            let tiers = (!job.tiers.is_empty()).then_some(&*job.tiers);
-            let mut decks = suggest_deck(&job.expanded_pool(), &metrics, &job.event, tiers);
+            // Without tier lists, as in Python: suggestions rest on win rates.
+            let mut decks = suggest_deck(&job.expanded_pool(), &metrics, &job.event, None);
             for deck in &mut decks {
                 deck_view::sort_deck(&mut deck.deck_cards);
                 deck_view::sort_deck(&mut deck.sideboard_cards);
@@ -302,7 +294,6 @@ mod tests {
             pool: vec![(Arc::new(Card::named("Sample")), 3)],
             event: "TradDraft".into(),
             dataset,
-            tiers: Arc::default(),
         }
     }
 
@@ -340,17 +331,10 @@ mod tests {
 
     #[test]
     fn stale_worker_result_is_dropped_after_any_input_changes() {
-        let grades = [("Sample".to_owned(), "A".to_owned())].into();
-        let tiers = Arc::new(TierData::from([("TIER0".to_owned(), grades)]));
         let mut picked = input(1);
         picked.pool[0].1 += 1;
         let event = "PremierDraft".to_owned();
-        let changed = [
-            input(2),
-            picked,
-            Input { tiers, ..input(1) },
-            Input { event, ..input(1) },
-        ];
+        let changed = [input(2), picked, Input { event, ..input(1) }];
         for now in changed {
             let (tx, mut panel) = waiting(input(1));
             tx.send(vec![suggestion(&["B"], "Consistent")]).unwrap();

@@ -265,8 +265,6 @@ impl<'a> Table<'a> {
                     row.set_selected(self.selected == Some(name));
                     for (field, text) in columns.iter().zip(&cells[index]) {
                         row.col(|ui| {
-                            // Selectable text would take the row's clicks.
-                            ui.style_mut().interaction.selectable_labels = false;
                             if tint_rows {
                                 let tint = theme::row_tint(&data.card.mana_cost);
                                 // Cover the gap between columns too.

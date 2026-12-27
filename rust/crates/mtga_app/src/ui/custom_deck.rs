@@ -856,6 +856,7 @@ mod tests {
             let mut config = Configuration::default();
             config.features.images_enabled = false;
             let core = Core {
+                online: false,
                 config,
                 config_file: dir.path().join("config.json"),
                 files: Vec::new(),

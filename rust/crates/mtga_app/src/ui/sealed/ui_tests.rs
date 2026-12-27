@@ -30,6 +30,7 @@ impl Harness {
         let mut config = Configuration::default();
         config.features.images_enabled = false;
         let mut core = Core {
+            online: false,
             files: Vec::new(),
             excluded: Default::default(),
             sets: SetDictionary::default(),

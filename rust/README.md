@@ -115,6 +115,11 @@ Wayland; `sticky` keeps the window visible on every workspace.
 - Its own data folder, see above.
 - No Tk `.tcl` theme files. The built-in themes keep their names.
 - Columns are moved from the header's right-click menu instead of by dragging.
+- Suggested decks appear together when all are ready, and tier lists do not
+  affect them (nor did they in Python).
+- Right-clicking a card always opens a menu; the card image shows on hover.
+- Sealed Studio saves after every change, asks before generated decks replace
+  yours, and keeps its pool's statistics when you load another set's dataset.
 - No splash screen: the window opens at once and reports progress in the top bar.
 - No check for a new application version. That check offers upstream's Python
   releases, which would replace this app.
@@ -136,3 +141,12 @@ every append. All public draft fixtures run by default, with split lines,
 one-line and five-line batches, and the whole file. Pass specific fixture names
 or use `--log /path/to/copied/Player.log --chunks 5` for a read-only input copy.
 Each scanner writes to its own scratch folder. Do not commit personal logs.
+
+### Check deck building parity
+
+```sh
+.venv/bin/python rust/tools/compare_decks.py /path/to/copied/BLB_PremierDraft_All_Data.json
+```
+
+deals seeded pools from a dataset and compares the suggested decks and Sealed
+builds of both versions card by card.
