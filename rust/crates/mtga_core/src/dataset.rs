@@ -196,6 +196,27 @@ fn py_str(value: Option<&Value>) -> String {
     }
 }
 
+/// Unknown ids being resolved away from their [`Dataset`]; see
+/// [`Dataset::begin_resolution`].
+#[derive(Debug)]
+pub struct ResolutionJob {
+    ids: Vec<String>,
+    resolver: Dataset,
+    generation: u64,
+}
+
+impl ResolutionJob {
+    /// The MTGA install folder the dataset was given, for the caller's source.
+    pub fn db_path(&self) -> Option<&Path> {
+        self.resolver.db_path.as_deref()
+    }
+
+    /// The slow part: database and network lookups through `source`.
+    pub fn run(&mut self, source: &mut dyn CardSource) {
+        self.resolver.resolve_data_by_id(&self.ids, source);
+    }
+}
+
 /// Dataset: the active 17Lands set plus the cache of cards resolved by id.
 #[derive(Debug)]
 pub struct Dataset {
@@ -734,6 +755,18 @@ impl Dataset {
     /// seconds (capped at 300) and are given up after
     /// [`Dataset::MAX_RESOLVE_ATTEMPTS`] tries until a dataset switch.
     pub fn resolve_pending(&mut self, now: f64, source: &mut dyn CardSource) -> bool {
+        let Some(mut job) = self.begin_resolution(now) else {
+            return false;
+        };
+        job.run(source);
+        self.finish_resolution(job, now)
+    }
+
+    /// First third of [`Self::resolve_pending`]: the ids due at `now` with a
+    /// private snapshot to resolve them against. The job can run on another
+    /// thread; hand it back to [`Self::finish_resolution`]. Start only one at a
+    /// time (Python's `_resolving` flag).
+    pub fn begin_resolution(&self, now: f64) -> Option<ResolutionJob> {
         let ids: Vec<String> = self
             .pending_ids
             .iter()
@@ -741,7 +774,7 @@ impl Dataset {
             .cloned()
             .collect();
         if ids.is_empty() {
-            return false;
+            return None;
         }
 
         // Resolve against a private snapshot, like Python's resolver copy.
@@ -749,7 +782,25 @@ impl Dataset {
         resolver.skip_unresolved_ids = self.skip_unresolved_ids;
         resolver.name_index = self.name_index.clone();
         resolver.unknown_id_cache = self.unknown_id_cache.clone();
-        resolver.resolve_data_by_id(&ids, source);
+        Some(ResolutionJob {
+            ids,
+            resolver,
+            generation: self.generation,
+        })
+    }
+
+    /// Last third of [`Self::resolve_pending`]: publishes a finished job. A job
+    /// started before a dataset switch is dropped; its ids are queued again by
+    /// the next lookup.
+    pub fn finish_resolution(&mut self, job: ResolutionJob, now: f64) -> bool {
+        let ResolutionJob {
+            ids,
+            resolver,
+            generation,
+        } = job;
+        if generation != self.generation {
+            return false;
+        }
 
         let mut changed = false;
         for aid in &ids {

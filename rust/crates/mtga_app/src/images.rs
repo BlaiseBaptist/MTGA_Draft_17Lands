@@ -95,7 +95,10 @@ impl ImageCache {
                     return ImageState::Loading;
                 };
                 drop(slots);
-                let texture = ctx.load_texture(url, image, TextureOptions::LINEAR);
+                // Mipmaps keep the small cards of Sealed Studio readable.
+                let options =
+                    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                let texture = ctx.load_texture(url, image, options);
                 self.textures.insert(url.to_string(), texture);
                 ImageState::Ready(&self.textures[url])
             }

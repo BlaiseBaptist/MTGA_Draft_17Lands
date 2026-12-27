@@ -210,8 +210,10 @@ impl FileState {
 
 impl Log for DebugLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        // Python's logger is at DEBUG: every level except Trace.
-        metadata.level() <= Level::Debug
+        // Python's logger is at DEBUG: every level except Trace. The global
+        // logger also hears our dependencies; keep only their warnings.
+        let ours = metadata.target().starts_with("mtga_");
+        metadata.level() <= if ours { Level::Debug } else { Level::Warn }
     }
 
     fn log(&self, record: &Record) {
@@ -309,10 +311,13 @@ mod tests {
         let logger =
             DebugLogger::open_at(&dir.path().join("debug.log"), secs(2026, 12, 11, 0, 0, 0))
                 .unwrap();
-        let meta = |level| Metadata::builder().level(level).build();
+        let meta = |level| Metadata::builder().level(level).target("mtga_app").build();
         assert!(logger.enabled(&meta(Level::Debug)));
         assert!(logger.enabled(&meta(Level::Error)));
         assert!(!logger.enabled(&meta(Level::Trace)));
+        let library = |level| Metadata::builder().level(level).target("ureq").build();
+        assert!(logger.enabled(&library(Level::Warn)));
+        assert!(!logger.enabled(&library(Level::Info)));
     }
 
     #[test]

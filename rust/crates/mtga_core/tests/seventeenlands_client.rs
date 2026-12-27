@@ -495,7 +495,7 @@ fn process_color_ratings_rejects_shapes_python_would_crash_on() {
     for data in [
         json!({"short_name": "W"}),
         json!(["not an object"]),
-        json!([{"short_name": 5, "games": 6000}]),
+        json!([{"short_name": ["W"], "games": 6000}]),
         json!([{"short_name": "W", "games": "6000"}]),
         json!([{"is_summary": true, "games": 10.5}]),
     ] {
@@ -1004,4 +1004,17 @@ fn download_set_data_merges_archetypes_into_one_card() {
     assert_eq!(sol_ring.deck_colors["All Decks"].gihwr, Some(60.0));
     assert_eq!(sol_ring.deck_colors["WU"].gihwr, Some(55.0));
     assert_eq!(cards.len(), 1);
+}
+
+/// The live service numbers its summary rows.
+#[test]
+fn numbered_summary_rows_do_not_fail_the_color_ratings() {
+    let data = serde_json::json!([
+        {"is_summary": true, "color_name": "Two-color", "short_name": 2, "wins": 5000, "games": 10000},
+        {"is_summary": false, "color_name": "Azorius (WU)", "short_name": "WU", "wins": 5600, "games": 10000},
+        {"is_summary": true, "color_name": "All Decks", "short_name": "All", "wins": 6000, "games": 11000},
+    ]);
+    let (ratings, games) = Seventeenlands::process_color_ratings(&data, None, 5000.0).unwrap();
+    assert_eq!(ratings["WU"], 56.0);
+    assert_eq!(games, 11000);
 }

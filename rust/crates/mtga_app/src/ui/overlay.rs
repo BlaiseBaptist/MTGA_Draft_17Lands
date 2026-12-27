@@ -1,131 +1,100 @@
-//! Compact, read-only draft overlay.
+//! Mini Mode: the compact view to keep beside Arena.
 //!
-//! This is deliberately only a root-window layout. The caller opts into it
-//! when constructing the app; Sway or macOS then owns normal window placement,
-//! decoration, moving, closing, and any sticky/floating policy. In particular,
-//! it does not create a second viewport or request compositor-specific state.
+//! It is the main window with another layout, not a second one. Sway or macOS
+//! owns placement and stacking; started with `--overlay` the window has its
+//! own Wayland app ID for a floating rule.
 
-use eframe::egui::{self, Align, Grid, Layout, RichText, ScrollArea, Ui};
+use eframe::egui::{Align, Layout, RichText, ScrollArea, Ui};
 
 use super::MtgaApp;
-use crate::draft::DraftStatus;
+use super::card_table::{Table, TableRow};
+use super::core::Action;
+use super::top_bar::filter_selector;
+use super::widgets::placeholder;
 use crate::theme;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayTab {
+    #[default]
+    Pack,
+    Advisor,
+    Stats,
+    Pool,
+}
+
 impl MtgaApp {
-    /// Draw the small, passive overlay view.
-    ///
-    /// It deliberately exposes no draft controls: a live source reports Arena
-    /// picks, and demo picks remain available only in the full dashboard.
     pub(super) fn overlay(&mut self, ui: &mut Ui) {
-        let (status_color, status) = match self.snapshot.status {
-            DraftStatus::Drafting if self.snapshot.pack_number == 0 => {
-                (theme::SUCCESS, self.snapshot.event.clone())
-            }
-            DraftStatus::Drafting => (
-                theme::SUCCESS,
-                format!(
-                    "Pack {} · Pick {}",
-                    self.snapshot.pack_number, self.snapshot.pick_number
-                ),
-            ),
-            DraftStatus::Complete => (theme::ACCENT_BRIGHT, "Draft complete".to_owned()),
-            DraftStatus::Waiting => (theme::TEXT_MUTED, "Waiting for draft…".to_owned()),
-        };
-
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("MTGA Draft Tool").strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(status).strong().color(status_color));
+        let (color, status) = self.status_text();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(status).strong().color(color));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let expand = ui.button("Expand").on_hover_text("Back to the full window");
+                if expand.clicked() {
+                    self.core.act(Action::MiniMode(false));
+                }
+                ui.menu_button("⚙", |ui| {
+                    filter_selector(ui, &mut self.core);
+                    if ui.button("Preferences…").clicked() {
+                        self.core.act(Action::OpenSettings);
+                    }
                 });
             });
-            let source = if self.live.is_some() {
-                "Arena live log".to_owned()
-            } else {
-                self.source.describe()
-            };
-            ui.label(RichText::new(source).small().color(theme::TEXT_MUTED));
-            if let Some(note) = &self.live_note {
-                ui.label(RichText::new(note).small().color(theme::WARNING));
-            }
-            if let Some(error) = &self.error {
-                ui.label(
-                    RichText::new(format!("⚠ {error}"))
-                        .small()
-                        .color(theme::ERROR),
-                );
-            }
-            if self.loading.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new("Loading dataset…").color(theme::TEXT_MUTED));
-                });
-            }
-
-            ui.add_space(4.0);
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("CURRENT PACK").small().strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Pool: {} card{} · {} distinct",
-                            self.analysis.pool_size,
-                            if self.analysis.pool_size == 1 {
-                                ""
-                            } else {
-                                "s"
-                            },
-                            self.analysis.pool.len(),
-                        ))
-                        .small()
-                        .color(theme::TEXT_MUTED),
-                    );
-                });
-            });
-
-            if self.analysis.rows.is_empty() {
-                let message = if self.loading.is_some() {
-                    "Scores will appear after the dataset loads."
-                } else if self.snapshot.status == DraftStatus::Complete {
-                    "No cards remain in this draft."
-                } else {
-                    "Waiting for a scored pack."
-                };
-                ui.label(RichText::new(message).color(theme::TEXT_MUTED));
-            } else {
-                ScrollArea::vertical()
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        Grid::new("overlay_pack_rows")
-                            .num_columns(2)
-                            .spacing(egui::vec2(10.0, 3.0))
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for row in &self.analysis.rows {
-                                    ui.label(
-                                        RichText::new(row.card.name_or_empty())
-                                            .color(theme::rarity_color(&row.card.rarity)),
-                                    );
-                                    let score = row.rec.contextual_score;
-                                    ui.label(
-                                        RichText::new(format!("{score:.1}"))
-                                            .strong()
-                                            .color(theme::score_color(score)),
-                                    );
-                                    ui.end_row();
-                                }
-                            });
-                    });
-            }
-
-            ui.add_space(3.0);
-            let message = if self.live.is_some() {
-                "Read-only overlay — make picks in Arena."
-            } else {
-                "Read-only preview — omit --overlay to play the demo."
-            };
-            ui.label(RichText::new(message).small().color(theme::TEXT_MUTED));
         });
+        let dataset = self
+            .core
+            .current_file()
+            .map_or_else(|| "No dataset".to_owned(), |file| file.label());
+        let info = format!("{dataset} | {}", self.core.analysis.filter);
+        ui.label(RichText::new(info).small().color(theme::text_muted()));
+
+        let advisor = self.core.config.settings.advisor_enabled;
+        ui.horizontal(|ui| {
+            for (tab, title) in [
+                (OverlayTab::Pack, "Pack"),
+                (OverlayTab::Advisor, "Advisor"),
+                (OverlayTab::Stats, "Stats"),
+                (OverlayTab::Pool, "Pool"),
+            ] {
+                if tab != OverlayTab::Advisor || advisor {
+                    ui.selectable_value(&mut self.ui.overlay_tab, tab, title);
+                }
+            }
+        });
+        ui.separator();
+        let scroll = ScrollArea::vertical().auto_shrink([false, false]);
+        match self.ui.overlay_tab {
+            OverlayTab::Advisor if advisor => {
+                scroll.show(ui, |ui| self.advisor(ui, 5));
+            }
+            OverlayTab::Pack | OverlayTab::Advisor => self.overlay_pack(ui),
+            OverlayTab::Stats => {
+                scroll.show(ui, |ui| self.stats(ui));
+            }
+            OverlayTab::Pool => {
+                let pool = &self.core.analysis.pool;
+                let rows: Vec<TableRow> = pool.iter().map(TableRow::from).collect();
+                if rows.is_empty() {
+                    placeholder(ui, "Nothing picked yet.");
+                } else {
+                    Table::new("overlay_pool_table").show(ui, &rows, &mut self.core);
+                }
+            }
+        }
+    }
+
+    fn overlay_pack(&mut self, ui: &mut Ui) {
+        let (pack, missing) = (
+            self.core.analysis.rows.len(),
+            self.core.analysis.missing.len(),
+        );
+        if missing == 0 {
+            self.pack(ui, "overlay_table");
+            return;
+        }
+        // Share the height by card count, but keep both parts usable.
+        let share = (pack as f32 / (pack + missing) as f32).clamp(0.3, 0.7);
+        let size = [ui.available_width(), ui.available_height() * share].into();
+        ui.allocate_ui(size, |ui| self.pack(ui, "overlay_table"));
+        self.seen_cards(ui, "missing_table");
     }
 }

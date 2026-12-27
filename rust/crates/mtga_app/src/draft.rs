@@ -1,9 +1,12 @@
 //! Where the draft comes from.
 //!
-//! The UI only sees a [`DraftSnapshot`] (arena or dataset ids, no card data), so
-//! the log scanner can implement [`DraftSource`] later without touching the UI
-//! or the data layer. [`DemoDraft`] is the stand-in: it deals random packs from
-//! a dataset and lets the user take picks.
+//! The UI only sees a [`DraftSnapshot`] (arena or dataset ids, no card data).
+//! The log worker in `live` produces them from Arena; [`DemoDraft`] deals
+//! random packs from a dataset and lets the user take picks.
+
+use std::collections::HashMap;
+
+use mtga_core::log_scanner::HistoryEntry;
 
 /// Where the draft stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,8 +22,12 @@ pub enum DraftStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DraftSnapshot {
     pub status: DraftStatus,
-    /// Event name as the log gives it, e.g. `PremierDraft`.
+    /// Set code of the event, `""` when unknown.
+    pub set: String,
+    /// Event format as datasets name it, e.g. `PremierDraft`.
     pub event: String,
+    /// One of the `LIMITED_TYPE_*` constants (0 when unknown).
+    pub draft_type: i32,
     /// 1-based; 0 while waiting (Python's `pk`).
     pub pack_number: i64,
     /// 1-based pick inside the pack (Python's `pi`).
@@ -29,49 +36,64 @@ pub struct DraftSnapshot {
     pub pack: Vec<String>,
     /// Ids of the cards picked so far, one entry per copy.
     pub pool: Vec<String>,
+    /// Ids seen in this pack at its first pick and gone now.
+    pub missing: Vec<String>,
+    /// Ids already picked from this pack.
+    pub picked: Vec<String>,
+    /// Packs still to come back: the pick they return at, and their cards.
+    pub returning: Vec<(i64, Vec<String>)>,
+    /// Every pack seen, for signals and exports.
+    pub history: Vec<HistoryEntry>,
+    /// Our picks by pack slot, for exports.
+    pub picks_by_slot: Vec<Vec<String>>,
+    pub draft_id: String,
+    /// Arena's event entry; the only id a Sealed event has.
+    pub transaction_id: String,
 }
 
-/// A producer of draft snapshots. The UI polls it once per frame.
-pub trait DraftSource {
-    /// A new snapshot when something changed since the last call.
-    fn poll(&mut self) -> Option<DraftSnapshot>;
+/// Which draft a snapshot belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftKey {
+    draft_id: String,
+    transaction_id: String,
+    /// Tells drafts without ids apart. Grows with another event or pool.
+    serial: u64,
+}
 
-    /// Short description for the status bar, e.g. `Demo draft` or the log path.
-    fn describe(&self) -> String;
-
-    /// Take `card_id` from the current pack. Only the demo can do this; a log
-    /// source reports picks, it does not make them.
-    fn pick(&mut self, _card_id: &str) -> bool {
-        false
+impl DraftKey {
+    pub fn same(&self, other: &Self) -> bool {
+        // An id can be unknown at first, so only two known ones can differ.
+        let ids = [
+            (&self.draft_id, &other.draft_id),
+            (&self.transaction_id, &other.transaction_id),
+        ];
+        let known = || ids.iter().filter(|(a, b)| !a.is_empty() && !b.is_empty());
+        known().all(|(a, b)| a == b) && (known().next().is_some() || self.serial == other.serial)
     }
 
-    /// Whether [`DraftSource::pick`] and [`DraftSource::restart`] do anything.
-    fn interactive(&self) -> bool {
-        false
-    }
-
-    /// Start a new draft (demo only).
-    fn restart(&mut self) {}
-}
-
-/// The source used when no log scanner is plugged in and no demo was asked for.
-#[derive(Debug, Default)]
-pub struct WaitingSource {
-    sent: bool,
-}
-
-impl DraftSource for WaitingSource {
-    fn poll(&mut self) -> Option<DraftSnapshot> {
-        if self.sent {
-            return None;
+    /// The key for `next`, which came after `previous` with this key.
+    pub fn follow(&self, previous: &DraftSnapshot, next: &DraftSnapshot) -> Self {
+        let goes_on = (&next.set, &next.event) == (&previous.set, &previous.event)
+            && includes(&next.pool, &previous.pool);
+        Self {
+            draft_id: next.draft_id.clone(),
+            transaction_id: next.transaction_id.clone(),
+            serial: self.serial + u64::from(!goes_on),
         }
-        self.sent = true;
-        Some(DraftSnapshot::default())
     }
+}
 
-    fn describe(&self) -> String {
-        "No draft source".to_string()
+/// Whether `ids` holds every id of `earlier`, copies counted.
+pub fn includes(ids: &[String], earlier: &[String]) -> bool {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for id in ids {
+        *left.entry(id).or_default() += 1;
     }
+    earlier.iter().all(|id| {
+        left.get_mut(id.as_str())
+            .and_then(|count| count.checked_sub(1).map(|rest| *count = rest))
+            .is_some()
+    })
 }
 
 /// SplitMix64: enough randomness for dealing demo packs, no dependency.
@@ -150,8 +172,8 @@ impl DemoDraft {
                 event: self.event.clone(),
                 pack_number: PACKS,
                 pick_number: per_pack as i64,
-                pack: Vec::new(),
                 pool,
+                ..DraftSnapshot::default()
             };
         } else {
             let pick_index = picks_made % per_pack;
@@ -163,14 +185,16 @@ impl DemoDraft {
                 pick_number: pick_index as i64 + 1,
                 pack,
                 pool,
+                ..DraftSnapshot::default()
             };
         }
         self.dirty = true;
     }
 }
 
-impl DraftSource for DemoDraft {
-    fn poll(&mut self) -> Option<DraftSnapshot> {
+impl DemoDraft {
+    /// A new snapshot when something changed since the last call.
+    pub fn poll(&mut self) -> Option<DraftSnapshot> {
         if std::mem::take(&mut self.dirty) {
             Some(self.snapshot.clone())
         } else {
@@ -178,11 +202,8 @@ impl DraftSource for DemoDraft {
         }
     }
 
-    fn describe(&self) -> String {
-        "Demo draft (random packs)".to_string()
-    }
-
-    fn pick(&mut self, card_id: &str) -> bool {
+    /// Take `card_id` from the current pack.
+    pub fn pick(&mut self, card_id: &str) -> bool {
         if self.snapshot.status != DraftStatus::Drafting
             || !self.snapshot.pack.iter().any(|id| id == card_id)
         {
@@ -195,11 +216,8 @@ impl DraftSource for DemoDraft {
         true
     }
 
-    fn interactive(&self) -> bool {
-        true
-    }
-
-    fn restart(&mut self) {
+    /// Start a new draft.
+    pub fn restart(&mut self) {
         let start = self.start_pool.min(PACK_SIZE * PACKS as usize);
         let pool = self.deal(start, &[]);
         self.set_position(start, pool);
@@ -209,6 +227,52 @@ impl DraftSource for DemoDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_are_told_apart_by_id_or_by_their_pool() {
+        let shot = |draft: &str, entry: &str, pool: &[&str]| DraftSnapshot {
+            set: "OTJ".into(),
+            event: "QuickDraft".into(),
+            draft_id: draft.into(),
+            transaction_id: entry.into(),
+            pool: pool.iter().map(|id| (*id).to_owned()).collect(),
+            ..DraftSnapshot::default()
+        };
+        let follow = |shots: &[DraftSnapshot]| {
+            let mut last = (DraftKey::default(), DraftSnapshot::default());
+            let mut keys = Vec::new();
+            for next in shots {
+                last = (last.0.follow(&last.1, next), next.clone());
+                keys.push(last.0.clone());
+            }
+            keys
+        };
+        // The draft id arrives late; a look at another draft changes nothing.
+        let keys = follow(&[
+            shot("", "t1", &["1"]),
+            shot("d1", "t1", &["1", "2"]),
+            shot("d2", "t2", &["1", "2", "3"]),
+            shot("d1", "t1", &["1", "2"]),
+        ]);
+        assert!(keys[0].same(&keys[1]) && keys[1].same(&keys[3]));
+        assert!(!keys[1].same(&keys[2]));
+        // A set that gets its name later is still the same draft.
+        let unnamed = DraftSnapshot {
+            set: "UNKN".into(),
+            ..shot("d1", "t1", &["1"])
+        };
+        let keys = follow(&[unnamed, shot("d1", "t1", &["1"])]);
+        assert!(keys[0].same(&keys[1]));
+        // Without ids, a pool that starts over is another draft.
+        let keys = follow(&[
+            shot("", "", &["1"]),
+            shot("", "", &["1", "2"]),
+            shot("", "", &[]),
+            shot("", "", &["1", "2"]),
+        ]);
+        assert!(keys[0].same(&keys[1]));
+        assert!(!keys[1].same(&keys[3]));
+    }
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| i.to_string()).collect()
@@ -290,13 +354,5 @@ mod tests {
         demo.restart();
         let snap = demo.poll().unwrap();
         assert_eq!(snap.pool.len(), 4);
-    }
-
-    #[test]
-    fn waiting_source_reports_once() {
-        let mut source = WaitingSource::default();
-        assert_eq!(source.poll().unwrap().status, DraftStatus::Waiting);
-        assert!(source.poll().is_none());
-        assert!(!source.interactive());
     }
 }

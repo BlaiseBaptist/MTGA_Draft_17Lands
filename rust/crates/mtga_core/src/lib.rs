@@ -21,7 +21,6 @@ pub mod advisor {
     pub mod simulator;
 }
 
-// Stubs for the next batch of ports; each file only holds a TODO doc comment.
 pub mod app_update;
 pub mod configuration;
 pub mod dataset_manifest;

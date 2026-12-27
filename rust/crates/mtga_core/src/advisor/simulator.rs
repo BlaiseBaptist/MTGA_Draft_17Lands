@@ -337,9 +337,9 @@ fn can_pay(card: usize, arrays: &DeckArrays, n_src: i64, cover: &[i32; 32]) -> b
     for subset in 1usize..(1 << k) {
         let mut union = 0;
         let mut size = 0;
-        for p in 0..k {
+        for (p, colors) in arrays.pips[card][..k].iter().enumerate() {
             if subset & (1 << p) != 0 {
-                union |= arrays.pips[card][p];
+                union |= *colors;
                 size += 1;
             }
         }

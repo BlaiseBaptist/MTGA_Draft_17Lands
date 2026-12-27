@@ -1,63 +1,45 @@
-//! The data layer: a loaded dataset, its set metrics, and the advisor run on a
+//! The data layer: a dataset, its set metrics, and the advisor run on a
 //! [`DraftSnapshot`]. No UI types in here, so it is testable without a window.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
+use mtga_core::advisor::deck_scorer::identify_top_pairs;
 use mtga_core::advisor::engine::{DraftAdvisor, PoolMetrics};
 use mtga_core::advisor::schema::Recommendation;
 use mtga_core::card::Card;
+use mtga_core::card_logic::{
+    CardLookup, DraftHistoryEntry, SetMetricsSource, export_draft_to_csv, export_draft_to_json,
+    filter_options, get_deck_metrics,
+};
+use mtga_core::configuration::Settings;
 use mtga_core::constants;
 use mtga_core::dataset::Dataset;
+use mtga_core::log_scanner::color_win_rates;
+use mtga_core::paths::Paths;
 use mtga_core::set_metrics::SetMetrics;
+use mtga_core::signals::SignalCalculator;
 use mtga_core::utils::FileIntegrity;
 
 use crate::draft::DraftSnapshot;
+use crate::resolver::Resolver;
 
 /// Archetype key of the all-players stats.
-pub const ALL_DECKS: &str = "All Decks";
-/// Highest mana value that gets its own bar in the curve; more is lumped in.
-pub const CURVE_MAX: usize = 7;
-
-/// The 17Lands numbers of one card in one archetype.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct CardStats {
-    pub gihwr: Option<f64>,
-    pub ohwr: Option<f64>,
-    pub iwd: Option<f64>,
-    pub alsa: Option<f64>,
-    pub ata: Option<f64>,
-    pub samples: Option<f64>,
-}
-
-impl CardStats {
-    /// Stats for `archetype`; a zero win rate counts as "no data", as the
-    /// Python tables show it.
-    pub fn of(card: &Card, archetype: &str) -> Option<Self> {
-        let s = card.stats(archetype)?;
-        let positive = |v: Option<f64>| v.filter(|v| *v != 0.0);
-        Some(Self {
-            gihwr: positive(s.gihwr),
-            ohwr: positive(s.ohwr),
-            iwd: s.iwd,
-            alsa: s.alsa,
-            ata: s.ata,
-            samples: s.samples,
-        })
-    }
-}
+pub const ALL_DECKS: &str = constants::FILTER_OPTION_ALL_DECKS;
 
 /// One line of the pack table.
 #[derive(Debug, Clone)]
 pub struct PackRow {
     pub id: String,
     pub card: Arc<Card>,
-    pub rec: Recommendation,
-    /// All players.
-    pub all: CardStats,
-    /// In the pool's main archetype, when the card has data there.
-    pub lane: Option<CardStats>,
+    /// `None` while the advisor is switched off.
+    pub rec: Option<Recommendation>,
+    /// Already taken from this pack.
+    pub picked: bool,
+    /// Picks at which another copy may come back.
+    pub returns_at: Vec<i64>,
 }
 
 /// A distinct card in the pool and how many copies.
@@ -72,40 +54,123 @@ pub struct PoolEntry {
 pub struct Analysis {
     /// Best recommendation first.
     pub rows: Vec<PackRow>,
-    /// By mana value, then name.
+    /// Seen in this pack at its first pick, gone now.
+    pub missing: Vec<Arc<Card>>,
+    /// Distinct cards by mana value, then name.
     pub pool: Vec<PoolEntry>,
-    pub pool_size: usize,
+    /// One entry per copy, in pick order.
+    pub taken: Vec<Card>,
+    /// The archetype whose numbers the tables show, after resolving Auto.
+    pub filter: String,
     pub main_colors: Vec<String>,
     pub main_archetype: String,
-    pub color_counts: IndexMap<String, i64>,
     pub pool_metrics: PoolMetrics,
-    /// Non-land cards by mana value; the last bucket is `CURVE_MAX` and up.
-    pub curve: [usize; CURVE_MAX + 1],
-    /// Pack ids the dataset did not know (dropped from `rows`).
+    /// Non-land cards by mana value; the last bucket is 7 and up.
+    pub curve: [i64; 8],
+    /// Pool cards by main type, basics excluded.
+    pub type_counts: IndexMap<&'static str, usize>,
+    /// Open-lane score by color.
+    pub signals: IndexMap<String, f64>,
+    /// Pack ids nobody could name yet (absent from `rows`).
     pub unknown_ids: usize,
+    /// Most cards the draft can hold; 0 when no pack was seen.
+    pub expected_picks: usize,
 }
 
-/// A dataset plus the metrics derived from it.
+/// Main types in the order Python assigns a card to one of them.
+pub const MAIN_TYPES: [&str; 8] = [
+    "Creature",
+    "Planeswalker",
+    "Battle",
+    "Instant",
+    "Sorcery",
+    "Enchantment",
+    "Artifact",
+    "Land",
+];
+
+/// A dataset plus the metrics derived from it. Without a dataset file it still
+/// names cards from the Arena database.
 pub struct Session {
     dataset: Dataset,
     metrics: SetMetrics,
+    has_data: bool,
+}
+
+struct Lookup<'a>(RefCell<&'a mut Dataset>);
+
+impl CardLookup for Lookup<'_> {
+    fn get_data_by_id(&self, id_list: &[String]) -> Vec<Card> {
+        self.0
+            .borrow_mut()
+            .get_data_by_id(id_list)
+            .iter()
+            .map(|card| Card::clone(card))
+            .collect()
+    }
 }
 
 impl Session {
-    pub fn metrics(&self) -> &SetMetrics {
-        &self.metrics
+    /// No statistics; cards appear as their ids are resolved.
+    pub fn empty(paths: &Paths, database: Option<PathBuf>) -> Self {
+        let dataset = Dataset::new(true, database, paths);
+        let metrics = SetMetrics::new(Some(&dataset), 2);
+        Self {
+            dataset,
+            metrics,
+            has_data: false,
+        }
     }
 
     /// Load a dataset file and compute its set metrics.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let mut dataset = Dataset::detached(false, None);
-        match dataset.open_file(path) {
+    pub fn load(path: &Path, paths: &Paths, database: Option<PathBuf>) -> Result<Self, String> {
+        let mut session = Self::empty(paths, database);
+        match session.dataset.open_file(path) {
             Ok(FileIntegrity::Valid) => {}
             Ok(other) => return Err(format!("{}: {other:?}", path.display())),
             Err(err) => return Err(format!("{}: {err}", path.display())),
         }
-        let metrics = SetMetrics::new(Some(&dataset), 2);
-        Ok(Self { dataset, metrics })
+        session.metrics = SetMetrics::new(Some(&session.dataset), 2);
+        session.has_data = true;
+        Ok(session)
+    }
+
+    pub fn metrics(&self) -> &SetMetrics {
+        &self.metrics
+    }
+
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+
+    /// Whether a 17Lands dataset is loaded.
+    pub fn has_data(&self) -> bool {
+        self.has_data
+    }
+
+    /// Use another Arena install for unknown ids.
+    pub fn set_database(&mut self, database: Option<PathBuf>) {
+        self.dataset.db_path = database;
+        self.dataset.unknown_id_cache.clear();
+    }
+
+    /// See [`Resolver::pump`].
+    pub fn resolve(&mut self, resolver: &mut Resolver) -> bool {
+        resolver.pump(&mut self.dataset)
+    }
+
+    /// Whether ids still wait for a name.
+    pub fn resolving(&self) -> bool {
+        self.dataset.pending_ids().next().is_some()
+    }
+
+    /// The deck-filter menu: label to key.
+    pub fn filters(&self, label_type: &str) -> IndexMap<String, String> {
+        color_win_rates(
+            self.dataset.get_color_ratings(),
+            constants::DECK_FILTERS,
+            label_type,
+        )
     }
 
     /// Ids a demo draft may deal: named, primary-face, non-basic cards.
@@ -123,89 +188,188 @@ impl Session {
             .collect()
     }
 
+    pub fn export_csv(&mut self, snapshot: &DraftSnapshot) -> String {
+        let history = history(snapshot);
+        let lookup = Lookup(RefCell::new(&mut self.dataset));
+        export_draft_to_csv(&history, &lookup, &snapshot.picks_by_slot)
+    }
+
+    pub fn export_json(&mut self, snapshot: &DraftSnapshot) -> String {
+        let history = history(snapshot);
+        let lookup = Lookup(RefCell::new(&mut self.dataset));
+        export_draft_to_json(&history, &lookup, &snapshot.picks_by_slot)
+    }
+
+    fn cards(&mut self, ids: &[String]) -> Vec<Card> {
+        Lookup(RefCell::new(&mut self.dataset)).get_data_by_id(ids)
+    }
+
     /// Resolve the snapshot's ids and run the advisor over the pack.
     pub fn analyze(
         &mut self,
         snapshot: &DraftSnapshot,
         cards_per_pick: i64,
         players: i64,
+        settings: &Settings,
     ) -> Analysis {
-        let pool_cards: Vec<Card> = self
-            .dataset
-            .get_data_by_id(&snapshot.pool)
-            .iter()
-            .map(|c| Card::clone(c))
-            .collect();
-        let advisor = DraftAdvisor::new(&self.metrics, pool_cards);
-
-        let mut pack_ids = Vec::with_capacity(snapshot.pack.len());
-        let mut pack_cards: Vec<Card> = Vec::with_capacity(snapshot.pack.len());
-        let mut by_name: IndexMap<String, (String, Arc<Card>)> = IndexMap::new();
-        for id in &snapshot.pack {
-            if let Some(card) = self.dataset.get_data_by_id(std::slice::from_ref(id)).pop() {
-                pack_ids.push(id.clone());
-                pack_cards.push(Card::clone(&card));
-                by_name.insert(card.name_or_empty().to_string(), (id.clone(), card));
+        let taken = self.cards(&snapshot.pool);
+        let picked = self.dataset.get_names_by_id(&snapshot.picked);
+        let missing = self.dataset.get_data_by_id(&snapshot.missing);
+        let mut returns: IndexMap<String, Vec<i64>> = IndexMap::new();
+        for (pick, ids) in &snapshot.returning {
+            for name in self.dataset.get_names_by_id(ids) {
+                returns.entry(name).or_default().push(*pick);
             }
         }
-        let unknown_ids = snapshot.pack.len() - pack_ids.len();
 
-        let recs = advisor.evaluate_pack(
-            &pack_cards,
-            snapshot.pick_number,
-            snapshot.pack_number,
-            cards_per_pick,
-            players,
-        );
-        let archetype = advisor.main_archetype.as_str();
-        let rows = recs
+        let mut pack: Vec<(String, Arc<Card>)> = Vec::with_capacity(snapshot.pack.len());
+        for id in &snapshot.pack {
+            if let Some(card) = self.dataset.get_data_by_id(std::slice::from_ref(id)).pop() {
+                pack.push((id.clone(), card));
+            }
+        }
+        let unknown_ids = snapshot.pack.len() - pack.len();
+        let signals = self.signals(snapshot);
+
+        let advisor = DraftAdvisor::new(&self.metrics, taken.clone());
+        let mut recs: IndexMap<String, Recommendation> = IndexMap::new();
+        if settings.advisor_enabled {
+            let cards: Vec<Card> = pack.iter().map(|(_, card)| Card::clone(card)).collect();
+            for rec in advisor.evaluate_pack(
+                &cards,
+                snapshot.pick_number,
+                snapshot.pack_number,
+                cards_per_pick,
+                players,
+            ) {
+                recs.entry(rec.card_name.clone()).or_insert(rec);
+            }
+        }
+        let mut rows: Vec<PackRow> = pack
             .into_iter()
-            .filter_map(|rec| {
-                let (id, card) = by_name.get(&rec.card_name)?.clone();
-                let all = CardStats::of(&card, ALL_DECKS).unwrap_or_default();
-                let lane = (archetype != ALL_DECKS)
-                    .then(|| CardStats::of(&card, archetype))
-                    .flatten()
-                    .filter(|s| s.gihwr.is_some());
-                Some(PackRow {
+            .map(|(id, card)| {
+                let name = card.name_or_empty();
+                let mut returns_at = returns.get(name).cloned().unwrap_or_default();
+                returns_at.sort_unstable();
+                PackRow {
                     id,
+                    rec: recs.get(name).cloned(),
+                    picked: picked.iter().any(|p| p == name),
+                    returns_at,
                     card,
-                    rec,
-                    all,
-                    lane,
-                })
+                }
             })
             .collect();
+        // Stable: ties keep the advisor's order.
+        rows.sort_by_key(|row| {
+            recs.get_index_of(row.card.name_or_empty())
+                .unwrap_or(usize::MAX)
+        });
 
-        let (pool, curve) = summarize_pool(&advisor.pool);
+        let filter = filter_options(
+            &taken,
+            &settings.deck_filter,
+            &self.metrics,
+            |deck: &[Card], metrics: &dyn SetMetricsSource| {
+                identify_top_pairs(deck, Some(metrics), None)
+            },
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| ALL_DECKS.to_owned());
+
         Analysis {
             rows,
-            pool,
-            pool_size: advisor.pool.len(),
+            missing,
+            pool: stack_pool(&taken),
+            filter,
             main_colors: advisor.main_colors.clone(),
             main_archetype: advisor.main_archetype.clone(),
-            color_counts: advisor.color_counts.clone(),
             pool_metrics: advisor.pool_metrics,
-            curve,
+            curve: get_deck_metrics(&taken).distribution_all,
+            type_counts: count_types(&taken),
+            taken,
+            signals,
             unknown_ids,
+            expected_picks: expected_picks(snapshot),
         }
+    }
+
+    fn signals(&mut self, snapshot: &DraftSnapshot) -> IndexMap<String, f64> {
+        let calculator = SignalCalculator::new(&self.metrics);
+        let mut scores: IndexMap<String, f64> = constants::CARD_COLORS
+            .iter()
+            .map(|color| ((*color).to_owned(), 0.0))
+            .collect();
+        // Pack 2 passes the other way, so it says nothing about our neighbor.
+        for entry in snapshot.history.iter().filter(|entry| entry.pack != 2) {
+            let cards = self.cards(&entry.cards);
+            for (color, value) in calculator.calculate_pack_signals(&cards, entry.pick as f64) {
+                *scores.entry(color).or_default() += value;
+            }
+        }
+        scores
     }
 }
 
-fn summarize_pool(cards: &[Card]) -> (Vec<PoolEntry>, [usize; CURVE_MAX + 1]) {
-    let mut by_name: IndexMap<String, PoolEntry> = IndexMap::new();
-    let mut curve = [0; CURVE_MAX + 1];
+fn history(snapshot: &DraftSnapshot) -> Vec<DraftHistoryEntry> {
+    snapshot
+        .history
+        .iter()
+        .map(|entry| DraftHistoryEntry {
+            pack: entry.pack,
+            pick: entry.pick,
+            cards: entry.cards.clone(),
+        })
+        .collect()
+}
+
+/// Picks in a full draft, from the largest pack seen (Python's
+/// `_update_dashboard_state`).
+fn expected_picks(snapshot: &DraftSnapshot) -> usize {
+    let largest = snapshot
+        .history
+        .iter()
+        .map(|entry| entry.pick.max(1) as usize + entry.cards.len() - 1)
+        .max()
+        .unwrap_or(0);
+    match largest {
+        13 => 39,
+        n if n >= 15 => n * 3,
+        _ => 42,
+    }
+}
+
+fn is_basic(card: &Card) -> bool {
+    card.types.iter().any(|t| t == "Basic")
+        || constants::BASIC_LANDS.contains(&card.name_or_empty())
+}
+
+/// Cards per main type, basic lands excluded.
+pub fn count_types(cards: &[Card]) -> IndexMap<&'static str, usize> {
+    let mut counts: IndexMap<&'static str, usize> =
+        MAIN_TYPES.iter().map(|main| (*main, 0)).collect();
+    for card in cards.iter().filter(|card| !is_basic(card)) {
+        if let Some(main) = MAIN_TYPES
+            .iter()
+            .find(|main| card.types.iter().any(|t| t == *main))
+        {
+            *counts.entry(*main).or_default() += card.count_or_one().max(0) as usize;
+        }
+    }
+    counts
+}
+
+fn stack_pool(cards: &[Card]) -> Vec<PoolEntry> {
+    let mut by_name: IndexMap<&str, PoolEntry> = IndexMap::new();
     for card in cards {
         by_name
-            .entry(card.name_or_empty().to_string())
+            .entry(card.name_or_empty())
             .and_modify(|e| e.count += 1)
             .or_insert_with(|| PoolEntry {
                 card: Arc::new(card.clone()),
                 count: 1,
             });
-        if !card.types.iter().any(|t| t == "Land") {
-            curve[(card.cmc.max(0.0) as usize).min(CURVE_MAX)] += 1;
-        }
     }
     let mut pool: Vec<PoolEntry> = by_name.into_values().collect();
     pool.sort_by(|a, b| {
@@ -214,13 +378,14 @@ fn summarize_pool(cards: &[Card]) -> (Vec<PoolEntry>, [usize; CURVE_MAX + 1]) {
             .total_cmp(&b.card.cmc)
             .then_with(|| a.card.name_or_empty().cmp(b.card.name_or_empty()))
     });
-    (pool, curve)
+    pool
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::draft::{DemoDraft, DraftSource, DraftStatus};
+    use crate::draft::{DemoDraft, DraftStatus};
+    use mtga_core::log_scanner::HistoryEntry;
     use std::fs;
     use std::path::PathBuf;
 
@@ -262,14 +427,79 @@ mod tests {
 
     fn session() -> (tempfile::TempDir, Session) {
         let dir = tempfile::tempdir().unwrap();
-        let session = Session::load(&write_dataset(dir.path())).unwrap();
+        let paths = Paths::new(dir.path(), dir.path());
+        let session = Session::load(&write_dataset(dir.path()), &paths, None).unwrap();
         (dir, session)
+    }
+
+    fn score(row: &PackRow) -> f64 {
+        row.rec.as_ref().unwrap().contextual_score
+    }
+
+    #[test]
+    fn wheel_signals_and_picked_cards_come_from_the_log() {
+        let (_dir, mut session) = session();
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let snapshot = DraftSnapshot {
+            status: DraftStatus::Drafting,
+            pack_number: 1,
+            pick_number: 9,
+            pack: ids(&["1000", "1019"]),
+            missing: ids(&["1003"]),
+            picked: ids(&["1000"]),
+            returning: vec![(10, ids(&["1019"])), (12, ids(&["1019", "1002"]))],
+            history: vec![
+                HistoryEntry {
+                    pack: 1,
+                    pick: 9,
+                    cards: ids(&["1000", "1019"]),
+                },
+                HistoryEntry {
+                    pack: 2,
+                    pick: 9,
+                    cards: ids(&["1018"]),
+                },
+            ],
+            ..DraftSnapshot::default()
+        };
+        let settings = Settings {
+            advisor_enabled: false,
+            ..Settings::default()
+        };
+        let analysis = session.analyze(&snapshot, 1, 8, &settings);
+        assert!(analysis.rows.iter().all(|row| row.rec.is_none()));
+        let row = |id: &str| analysis.rows.iter().find(|r| r.id == id).unwrap();
+        assert!(row("1000").picked && !row("1019").picked);
+        assert_eq!(row("1019").returns_at, [10, 12]);
+        assert_eq!(analysis.missing[0].name_or_empty(), "Card 3");
+        // Card 19 is green and late; the red pack-two card does not count.
+        assert!(analysis.signals["G"] > 0.0);
+        assert_eq!(analysis.signals["R"], 0.0);
+        assert!(session.export_csv(&snapshot).contains("Card 19"));
+        assert!(session.export_json(&snapshot).contains("Card 19"));
+    }
+
+    #[test]
+    fn full_draft_size_follows_the_largest_pack() {
+        let with = |pick, left| DraftSnapshot {
+            history: vec![HistoryEntry {
+                pack: 1,
+                pick,
+                cards: vec!["1".into(); left],
+            }],
+            ..DraftSnapshot::default()
+        };
+        assert_eq!(expected_picks(&DraftSnapshot::default()), 42);
+        assert_eq!(expected_picks(&with(1, 13)), 39);
+        assert_eq!(expected_picks(&with(3, 12)), 42);
+        assert_eq!(expected_picks(&with(2, 14)), 45);
     }
 
     #[test]
     fn load_reports_a_missing_file() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(Session::load(&dir.path().join("nope_Data.json")).is_err());
+        let paths = Paths::new(dir.path(), dir.path());
+        assert!(Session::load(&dir.path().join("nope_Data.json"), &paths, None).is_err());
     }
 
     #[test]
@@ -290,19 +520,17 @@ mod tests {
             pack: ["1000", "1010", "1019", "1005"].map(String::from).to_vec(),
             ..DraftSnapshot::default()
         };
-        let analysis = session.analyze(&snapshot, 1, 8);
+        let analysis = session.analyze(&snapshot, 1, 8, &Settings::default());
         assert_eq!(analysis.rows.len(), 4);
         assert_eq!(analysis.rows[0].id, "1019", "highest win rate first");
         assert!(
             analysis
                 .rows
                 .windows(2)
-                .all(|w| w[0].rec.contextual_score >= w[1].rec.contextual_score)
+                .all(|w| score(&w[0]) >= score(&w[1]))
         );
-        assert_eq!(analysis.rows[0].all.gihwr, Some(69.0));
-        assert_eq!(analysis.rows[0].all.samples, Some(1000.0));
-        assert!(analysis.rows[0].lane.is_none());
-        assert_eq!(analysis.pool_size, 0);
+        assert_eq!(analysis.filter, ALL_DECKS);
+        assert!(analysis.taken.is_empty());
     }
 
     #[test]
@@ -315,7 +543,7 @@ mod tests {
             pack: ["1000", "424242"].map(String::from).to_vec(),
             ..DraftSnapshot::default()
         };
-        let analysis = session.analyze(&snapshot, 1, 8);
+        let analysis = session.analyze(&snapshot, 1, 8, &Settings::default());
         assert_eq!(analysis.rows.len(), 1);
         assert_eq!(analysis.unknown_ids, 1);
     }
@@ -333,19 +561,18 @@ mod tests {
                 .to_vec(),
             ..DraftSnapshot::default()
         };
-        let analysis = session.analyze(&snapshot, 1, 8);
-        assert_eq!(analysis.pool_size, 6);
+        let analysis = session.analyze(&snapshot, 1, 8, &Settings::default());
+        assert_eq!(analysis.taken.len(), 6);
         assert_eq!(analysis.pool.len(), 5);
         let doubled = analysis.pool.iter().find(|e| e.count == 2).unwrap();
         assert_eq!(doubled.card.name_or_empty(), "Card 0");
-        assert_eq!(analysis.curve.iter().sum::<usize>(), 6);
+        assert_eq!(analysis.curve.iter().sum::<i64>(), 6);
         assert!(
             analysis
                 .pool
                 .windows(2)
                 .all(|w| w[0].card.cmc <= w[1].card.cmc)
         );
-        assert!(analysis.color_counts.values().any(|n| *n > 0));
     }
 
     #[test]
@@ -353,8 +580,8 @@ mod tests {
         let (_dir, mut session) = session();
         let mut demo = DemoDraft::new(session.draftable_ids(), "PremierDraft", 3, 11);
         let snap = demo.poll().unwrap();
-        let analysis = session.analyze(&snap, 1, 8);
+        let analysis = session.analyze(&snap, 1, 8, &Settings::default());
         assert_eq!(analysis.rows.len(), snap.pack.len());
-        assert_eq!(analysis.pool_size, 3);
+        assert_eq!(analysis.taken.len(), 3);
     }
 }

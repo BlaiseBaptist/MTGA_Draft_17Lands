@@ -3,7 +3,7 @@
 //! `SignalCalculator` only uses its `SetMetrics` in the constructor, to read the
 //! baseline win rate, so it keeps just that number. The metrics and the dataset
 //! come in through the [`SetMetricsSource`] and [`CardLookup`] traits of
-//! `card_logic` (the real types are not ported yet).
+//! `card_logic`.
 //!
 //! Deviations from Python: results are `IndexMap<String, f64>` in WUBRG order,
 //! and a card whose stat is JSON `null` counts as missing instead of raising

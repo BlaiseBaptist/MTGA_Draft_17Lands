@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -50,7 +50,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::card::Card;
 use crate::constants::{
@@ -71,7 +71,7 @@ use crate::set_metrics::SetMetrics;
 use crate::tier_list::{TierFolder, TierList};
 use crate::utils::{
     DatasetInfo, FileIntegrity, LocalSetCache, detect_string, json_find, normalize_color_string,
-    process_json, retrieve_local_set_list,
+    process_json, retrieve_local_set_list, write_atomic,
 };
 
 /// Python `LOG_TYPE_DRAFT`: the name of the draft-log logger.
@@ -275,6 +275,18 @@ struct DraftLogHandler {
     path: PathBuf,
     /// Opened on the first record (`FileHandler(delay=True)`).
     file: Option<File>,
+    /// Messages an earlier run wrote. The Arena log is read again after a
+    /// restart, and these must not be recorded twice.
+    recorded: HashSet<String>,
+}
+
+/// The messages in a draft log, without their time stamps.
+fn recorded_messages(path: &Path) -> HashSet<String> {
+    let bytes = fs::read(path).unwrap_or_default();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| Some(line.split_once(">,")?.1.to_owned()))
+        .collect()
 }
 
 /// The application draft log: one file per draft, one `<ddmmYYYY HH:MM:SS>,line`
@@ -299,7 +311,11 @@ impl DraftLog {
     }
 
     fn set_handler(&mut self, path: PathBuf) {
-        self.handler = Some(DraftLogHandler { path, file: None });
+        self.handler = Some(DraftLogHandler {
+            path,
+            file: None,
+            recorded: HashSet::new(),
+        });
     }
 
     fn info(&mut self, message: &str) {
@@ -310,6 +326,7 @@ impl DraftLog {
             return;
         };
         if handler.file.is_none() {
+            handler.recorded = recorded_messages(&handler.path);
             match OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -321,6 +338,9 @@ impl DraftLog {
                     return;
                 }
             }
+        }
+        if handler.recorded.contains(message) {
+            return;
         }
         if let Some(file) = handler.file.as_mut() {
             let stamp = chrono::Local::now().format("<%d%m%Y %H:%M:%S>");
@@ -415,6 +435,9 @@ pub struct ScannerOptions {
     pub step_through: bool,
     pub retrieve_unknown: bool,
     pub db_path: Option<PathBuf>,
+    /// Keep no recovery state: neither read the saved draft nor replace it.
+    /// For past logs, which must not disturb the live draft.
+    pub transient: bool,
 }
 
 /// A recognized event: what `__check_special_event` and
@@ -440,6 +463,7 @@ pub struct ArenaScanner {
 
     pub logging_enabled: bool,
     pub step_through: bool,
+    transient: bool,
     pub set_data: Dataset,
     pub tier_folder: TierFolder,
     pub draft_type: i32,
@@ -509,6 +533,7 @@ impl ArenaScanner {
             paths: paths.clone(),
             logging_enabled: false,
             step_through: options.step_through,
+            transient: options.transient,
             set_data: Dataset::new(options.retrieve_unknown, options.db_path, paths),
             tier_folder,
             draft_type: LIMITED_TYPE_UNKNOWN,
@@ -571,6 +596,18 @@ impl ArenaScanner {
     pub fn log_enable(&mut self, enable: bool) {
         self.logging_enabled = enable;
         self.log_suspend(!enable);
+        // A draft restored from the saved state continues its own log. Its
+        // start is not a new event when the Arena log is read again.
+        if enable && self.search_offset == 0 && self.draft_log.path().is_none() {
+            let restored = self
+                .check_special_event(&self.event_string)
+                .or_else(|| self.check_standard_event(&self.event_string));
+            let set = self.draft_sets.as_ref().and_then(|s| s.first()).cloned();
+            if let (Some(event), Some(set)) = (restored, set) {
+                let id = self.current_transaction_id.clone();
+                self.new_log(&set, &event.event_type, &id);
+            }
+        }
     }
 
     /// Prevents the application from updating the draft log file.
@@ -585,6 +622,9 @@ impl ArenaScanner {
     /// Python `__new_log`: create a new draft log file.
     fn new_log(&mut self, card_set: &str, event: &str, draft_id: &str) {
         if !self.logging_enabled {
+            // Logging may be turned on later; the previous draft's file is not
+            // this one's.
+            self.draft_log.handler = None;
             return;
         }
         let log_name = format!("DraftLog_{card_set}_{event}_{draft_id}.log");
@@ -617,7 +657,7 @@ impl ArenaScanner {
     }
 
     fn try_load_state(&mut self, target_draft_id: Option<&str>) -> Result<bool, ScanError> {
-        if !self.state_file.exists() {
+        if self.transient || !self.state_file.exists() {
             return Ok(false);
         }
         let text = fs::read_to_string(&self.state_file).map_err(|e| scan_error(e.to_string()))?;
@@ -698,6 +738,9 @@ impl ArenaScanner {
 
     /// Persists the memory state to disk to survive application crashes.
     pub fn save_state(&self) {
+        if self.transient {
+            return;
+        }
         let state = json!({
             "draft_type": self.draft_type,
             "draft_sets": self.draft_sets,
@@ -720,7 +763,7 @@ impl ArenaScanner {
         });
         let result = serde_json::to_vec(&state)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| fs::write(&self.state_file, bytes).map_err(|e| e.to_string()));
+            .and_then(|bytes| write_atomic(&self.state_file, &bytes).map_err(|e| e.to_string()));
         if let Err(error) = result {
             log::error!("Failed to save draft state: {error}");
         }
@@ -732,7 +775,7 @@ impl ArenaScanner {
             self.draft_start_offset = 0;
             self.file_size = 0;
             self.current_transaction_id = String::new();
-            if self.state_file.exists() {
+            if !self.transient && self.state_file.exists() {
                 let _ = fs::remove_file(&self.state_file);
             }
             self.set_data.clear();
@@ -817,6 +860,9 @@ impl ArenaScanner {
                     event_line = line.clone();
                     self.draft_start_offset = offset;
                     self.draft_start_time = self.last_seen_timestamp.clone();
+                } else if !did.is_empty() && did == self.current_transaction_id {
+                    // Read again; the draft log may not have it yet.
+                    self.draft_log.info(line.trim());
                 }
             } else if line.contains("InternalEventName") && line.contains("CardPool") {
                 // Deck recovery line.
@@ -915,6 +961,24 @@ impl ArenaScanner {
         self.number_of_players = matched.number_of_players;
         self.save_state();
         (true, matched.event_type, draft_id)
+    }
+
+    /// Name the current event's set again, after the set list grew. The draft
+    /// itself stays. Returns whether the set changed.
+    pub fn name_set_again(&mut self) -> bool {
+        let Some(matched) = self
+            .check_special_event(&self.event_string)
+            .or_else(|| self.check_standard_event(&self.event_string))
+        else {
+            return false;
+        };
+        let sets = Some(matched.sets);
+        if self.draft_sets == sets {
+            return false;
+        }
+        self.draft_sets = sets;
+        self.save_state();
+        true
     }
 
     fn check_special_event(&self, event_name: &str) -> Option<EventMatch> {
@@ -1677,16 +1741,6 @@ impl ArenaScanner {
         self.tier_folder.retrieve_data(&event_set).0
     }
 
-    /// Python `_has_win_rate`.
-    fn has_win_rate(value: &Value) -> bool {
-        match value {
-            Value::Number(n) => n.as_f64().is_some_and(|f| f > 0.0),
-            Value::Bool(b) => *b,
-            Value::String(s) => s.trim().parse::<f64>().is_ok_and(|f| f > 0.0),
-            _ => false,
-        }
-    }
-
     /// Python `retrieve_color_win_rate`: UI label to deck-filter key.
     pub fn retrieve_color_win_rate(&self, label_type: &str) -> IndexMap<String, String> {
         self.color_win_rate_for(DECK_FILTERS, label_type)
@@ -1699,101 +1753,93 @@ impl ArenaScanner {
         deck_filters: &[&str],
         label_type: &str,
     ) -> IndexMap<String, String> {
-        let ratings = self.set_data.get_color_ratings();
-        let mut deck_colors: IndexMap<String, String> = IndexMap::new();
-        for filter_key in deck_filters {
-            let std_key = normalize_color_string(filter_key);
-            let mut display_label = std_key.clone();
-            if label_type == constants::DECK_FILTER_FORMAT_NAMES
-                && let Some(name) = lookup(COLOR_NAMES_DICT, std_key.as_str())
-            {
-                display_label = name.to_string();
-            }
-            let rating = ratings.get(&std_key);
-            if *filter_key == constants::FILTER_OPTION_AUTO
-                || *filter_key == constants::FILTER_OPTION_ALL_DECKS
-            {
-                if let Some(rating) = rating {
-                    display_label = format!("{display_label} ({}%)", py_str(rating));
-                }
-                deck_colors.insert((*filter_key).to_string(), display_label);
-            } else if let Some(rating) = rating
-                && Self::has_win_rate(rating)
-            {
-                // Pairs the dataset lists at 0.0% have no games behind them;
-                // offering them only produces a table of "-".
-                deck_colors.insert(
-                    (*filter_key).to_string(),
-                    format!("{display_label} ({}%)", py_str(rating)),
-                );
-            }
+        color_win_rates(self.set_data.get_color_ratings(), deck_filters, label_type)
+    }
+
+    /// Slot of the current pick in the per-pack lists, `None` before a draft.
+    fn current_slot(&self) -> Option<usize> {
+        (self.current_pick != 0)
+            .then(|| (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize)
+    }
+
+    /// Ids picked from the current pack so far.
+    pub fn current_picked_ids(&self) -> Vec<String> {
+        self.current_slot()
+            .and_then(|slot| self.picked_cards.get(slot))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Ids seen in the current pack at its first pick and gone since.
+    pub fn current_missing_ids(&self) -> Vec<String> {
+        let slot = (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize;
+        match (self.initial_pack.get(slot), self.pack_cards.get(slot)) {
+            (Some(initial), Some(now)) => initial
+                .iter()
+                .filter(|id| !now.contains(id))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         }
-        deck_colors.into_iter().map(|(k, v)| (v, k)).collect()
+    }
+
+    /// The other packs that still come back: the pick they return at, and the
+    /// ids left in them after our own picks.
+    pub fn returning_packs(&self) -> Vec<(i64, Vec<String>)> {
+        let Some(current_slot) = self.current_slot() else {
+            return Vec::new();
+        };
+        let rotation_size = self.expected_players() as i64;
+        self.initial_pack
+            .iter()
+            .enumerate()
+            .filter(|(slot, pack)| *slot != current_slot && !pack.is_empty())
+            // A pack from slot i wheels back at pick (i+1) + rotation_size.
+            .map(|(slot, pack)| (slot, slot as i64 + 1 + rotation_size, pack))
+            .filter(|(_, return_pick, _)| *return_pick > self.current_pick)
+            .map(|(slot, return_pick, pack)| {
+                let picked: &[String] = self.picked_cards.get(slot).map_or(&[], Vec::as_slice);
+                let left = pack
+                    .iter()
+                    .filter(|id| !picked.contains(id))
+                    .cloned()
+                    .collect();
+                (return_pick, left)
+            })
+            .collect()
     }
 
     pub fn retrieve_current_picked_cards(&mut self) -> Vec<Arc<Card>> {
-        if self.current_pick == 0 {
-            return Vec::new();
-        }
-        let pack_index =
-            (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize;
-        match self.picked_cards.get(pack_index).cloned() {
-            Some(ids) => self.set_data.get_data_by_id(&ids),
-            None => Vec::new(),
-        }
+        let ids = self.current_picked_ids();
+        self.set_data.get_data_by_id(&ids)
     }
 
     pub fn retrieve_current_missing_cards(&mut self) -> Vec<Arc<Card>> {
-        let pack_index =
-            (self.current_pick - 1).rem_euclid(self.expected_players() as i64) as usize;
-        if pack_index < self.pack_cards.len() && pack_index < self.initial_pack.len() {
-            let card_list: Vec<String> = self.initial_pack[pack_index]
-                .iter()
-                .filter(|x| !self.pack_cards[pack_index].contains(x))
-                .cloned()
-                .collect();
-            return self.set_data.get_data_by_id(&card_list);
-        }
-        Vec::new()
+        let ids = self.current_missing_ids();
+        self.set_data.get_data_by_id(&ids)
     }
 
     /// Python `retrieve_current_pack_cards`: the current pack, each card with a
     /// `returnable_at` list (the picks at which it may wheel back).
     pub fn retrieve_current_pack_cards(&mut self) -> Vec<Card> {
-        if self.current_pick == 0 {
-            return Vec::new();
-        }
-        let expected_players = self.expected_players();
-        let pack_index = (self.current_pick - 1).rem_euclid(expected_players as i64) as usize;
-        let Some(pack_ids) = self.pack_cards.get(pack_index).cloned() else {
+        let Some(pack_ids) = self
+            .current_slot()
+            .and_then(|slot| self.pack_cards.get(slot))
+            .cloned()
+        else {
             return Vec::new();
         };
         let raw_cards = self.set_data.get_data_by_id(&pack_ids);
 
         // WHEEL PREDICTION: cross-reference initial_pack slots to see which
         // cards might come back.
-        let rotation_size = expected_players as i64;
         let mut returnable_picks_by_name: HashMap<String, Vec<i64>> = HashMap::new();
-        for i in 0..self.initial_pack.len() {
-            if i == pack_index || self.initial_pack[i].is_empty() {
-                continue;
-            }
-            // A pack from slot i wheels back at pick (i+1) + rotation_size.
-            let return_pick = (i as i64 + 1) + rotation_size;
-            if return_pick > self.current_pick {
-                let picked_from_slot: &[String] =
-                    self.picked_cards.get(i).map_or(&[], Vec::as_slice);
-                let remaining_ids: Vec<String> = self.initial_pack[i]
-                    .iter()
-                    .filter(|cid| !picked_from_slot.contains(cid))
-                    .cloned()
-                    .collect();
-                for name in self.set_data.get_names_by_id(&remaining_ids) {
-                    returnable_picks_by_name
-                        .entry(name)
-                        .or_default()
-                        .push(return_pick);
-                }
+        for (return_pick, ids) in self.returning_packs() {
+            for name in self.set_data.get_names_by_id(&ids) {
+                returnable_picks_by_name
+                    .entry(name)
+                    .or_default()
+                    .push(return_pick);
             }
         }
 
@@ -1858,6 +1904,54 @@ impl ArenaScanner {
     pub fn retrieve_draft_history(&self) -> &[HistoryEntry] {
         &self.draft_history
     }
+}
+
+/// Python `_has_win_rate`.
+fn has_win_rate(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => n.as_f64().is_some_and(|f| f > 0.0),
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim().parse::<f64>().is_ok_and(|f| f > 0.0),
+        _ => false,
+    }
+}
+
+/// The body of [`ArenaScanner::retrieve_color_win_rate`] over any dataset's
+/// color ratings, for callers whose dataset is not the scanner's.
+pub fn color_win_rates(
+    ratings: &Map<String, Value>,
+    deck_filters: &[&str],
+    label_type: &str,
+) -> IndexMap<String, String> {
+    let mut deck_colors: IndexMap<String, String> = IndexMap::new();
+    for filter_key in deck_filters {
+        let std_key = normalize_color_string(filter_key);
+        let mut display_label = std_key.clone();
+        if label_type == constants::DECK_FILTER_FORMAT_NAMES
+            && let Some(name) = lookup(COLOR_NAMES_DICT, std_key.as_str())
+        {
+            display_label = name.to_string();
+        }
+        let rating = ratings.get(&std_key);
+        if *filter_key == constants::FILTER_OPTION_AUTO
+            || *filter_key == constants::FILTER_OPTION_ALL_DECKS
+        {
+            if let Some(rating) = rating {
+                display_label = format!("{display_label} ({}%)", py_str(rating));
+            }
+            deck_colors.insert((*filter_key).to_string(), display_label);
+        } else if let Some(rating) = rating
+            && has_win_rate(rating)
+        {
+            // Pairs the dataset lists at 0.0% have no games behind them;
+            // offering them only produces a table of "-".
+            deck_colors.insert(
+                (*filter_key).to_string(),
+                format!("{display_label} ({}%)", py_str(rating)),
+            );
+        }
+    }
+    deck_colors.into_iter().map(|(k, v)| (v, k)).collect()
 }
 
 fn none_data_sources() -> IndexMap<String, String> {
@@ -2010,6 +2104,77 @@ mod tests {
         );
         assert!(scanner.taken_cards.is_empty());
         assert_eq!(scanner.retrieve_current_pack_and_pick(), (1, 1));
+    }
+
+    const JOIN: &str = "[UnityCrossThreadLogger]==> Event_Join {\"id\":\"t1\",\"EventName\":\"PremierDraft_OTJ_20240416\"}\n";
+
+    fn pack(pick: u8) -> String {
+        format!(
+            "[UnityCrossThreadLogger]Draft.Notify {{\"draftId\":\"d1\",\"SelfPack\":1,\"SelfPick\":{pick},\"PackCards\":\"{pick}1,{pick}2\"}}\n"
+        )
+    }
+
+    fn scan(paths: &Paths) -> ArenaScanner {
+        let mut scanner = scanner(paths);
+        scanner.log_enable(true);
+        scanner.draft_start_search();
+        scanner.draft_data_search();
+        scanner
+    }
+
+    #[test]
+    fn a_restart_keeps_recording_the_same_draft_without_repeats() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path(), temp.path());
+        let arena = temp.path().join("Player.log");
+        fs::write(&arena, JOIN.to_owned() + &pack(1)).unwrap();
+        let first = scan(&paths);
+        let log = first.draft_log.path().unwrap().to_path_buf();
+        drop(first);
+
+        fs::write(&arena, JOIN.to_owned() + &pack(1) + &pack(2)).unwrap();
+        assert_eq!(scan(&paths).draft_log.path(), Some(log.as_path()));
+        let recorded = fs::read_to_string(&log).unwrap();
+        let messages: Vec<&str> = recorded
+            .lines()
+            .map(|line| line.split_once(">,").unwrap().1)
+            .collect();
+        assert_eq!(messages, [JOIN.trim(), pack(1).trim(), pack(2).trim()]);
+
+        // Arena restarted, so the start of the draft is gone from its log.
+        fs::write(&arena, pack(3)).unwrap();
+        scan(&paths);
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(recorded.ends_with(&pack(3)));
+        assert_eq!(recorded.lines().count(), 4);
+
+        // The start is recorded even when the file was removed meanwhile.
+        fs::remove_file(&log).unwrap();
+        fs::write(&arena, JOIN.to_owned() + &pack(1)).unwrap();
+        scan(&paths);
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn a_transient_scanner_leaves_the_saved_draft_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path(), temp.path());
+        fs::write(temp.path().join("Player.log"), JOIN.to_owned() + &pack(1)).unwrap();
+        let live = scan(&paths);
+        let saved = fs::read(&live.state_file).unwrap();
+
+        let past = temp.path().join("DraftLog_BLB_QuickDraft_x.log");
+        fs::write(&past, JOIN.replace("OTJ", "BLB").replace("t1", "t2")).unwrap();
+        let options = ScannerOptions {
+            transient: true,
+            ..ScannerOptions::default()
+        };
+        let mut scanner = ArenaScanner::new(past, SetDictionary::default(), &paths, options);
+        assert!(scanner.event_string.is_empty());
+        assert!(scanner.draft_start_search());
+        scanner.draft_data_search();
+        scanner.clear_draft(true);
+        assert_eq!(fs::read(&live.state_file).unwrap(), saved);
     }
 
     #[test]

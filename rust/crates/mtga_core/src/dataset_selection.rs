@@ -453,7 +453,7 @@ mod tests {
     }
 
     // Selection half of tests/test_format_consistency.py::test_event_join_selects_format_and_matching_dataset.
-    // The event-join half needs the log scanner, which is not ported yet.
+    // The event-join half is in `log_scanner`.
     #[test]
     fn each_format_selects_its_own_dataset() {
         let cases = [

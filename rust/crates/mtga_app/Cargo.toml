@@ -10,11 +10,17 @@ publish.workspace = true
 mtga_core = { path = "../mtga_core" }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38", default-features = false }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ureq = { version = "3" }
 indexmap.workspace = true
 log = "0.4"
+rfd = "0.18"
+open = "5"
+chrono = "0.4"
+serde_json.workspace = true
+tempfile = "3.27.0"
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 
 [dev-dependencies]
-tempfile = "3.27.0"
-serde_json.workspace = true
+egui_kittest = { version = "0.38", default-features = false, features = ["eframe"] }
+rusqlite = { version = "0.44", features = ["bundled"] }

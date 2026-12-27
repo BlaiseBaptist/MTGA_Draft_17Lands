@@ -92,11 +92,18 @@ at a scratch directory holding a copy of that folder.
    marks hidden tabs stale. The 17Lands record lookup is rate-limited
    (`src/ui/dashboard_recap.py`).
 
-## Planned: Rust port
+## Rust app
 
-We plan to port the tool to Rust. Keep the Python app working until the port
-replaces it. The port must target Linux/Sway first and macOS second, and
-must not depend on the Windows-only code paths.
+`rust/` holds the port of the desktop app; see `rust/README.md`. It covers the
+Python app's features and is where new desktop work goes. The Python app stays
+until the Rust one has replaced it on both machines, so don't break it. The Rust
+app keeps its data in `~/.config/mtga-draft-tool` (macOS:
+`~/Library/Application Support/mtga-draft-tool`), copied once from the Python
+app's folder; treat both as user data and test with `--data-dir`. The server
+(`server/`) and `Tools/` stay in Python.
+
+Never depend on Windows-only code paths. `rust/tools/sway-shot.sh` runs a build
+in an invisible Sway session and takes a screenshot.
 
 ## Commits
 
