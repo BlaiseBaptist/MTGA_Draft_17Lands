@@ -29,6 +29,8 @@ impl Tab {
 
 impl MtgaApp {
     pub(super) fn tabs(&mut self, ui: &mut Ui) {
+        // The panel would shrink to a short message and stay that small.
+        ui.set_min_height(ui.available_height());
         ui.horizontal(|ui| {
             for (tab, title) in Tab::ALL {
                 ui.selectable_value(&mut self.ui.tab, tab, title);
