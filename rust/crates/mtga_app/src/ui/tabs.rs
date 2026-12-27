@@ -53,6 +53,8 @@ impl MtgaApp {
             Tab::Comparisons => panels.compare.show(ui, core),
             Tab::TierLists => panels.tiers.show(ui, core),
         }
+        // Keeps the panel's height when a tab has little to show.
+        ui.take_available_space();
     }
 
     pub(super) fn tab_strip_collapsed(&mut self, ui: &mut Ui) {

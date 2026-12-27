@@ -69,6 +69,8 @@ pub struct Core {
     pub analysis: Analysis,
     pub images: ImageCache,
     pub actions: Vec<Action>,
+    /// Whether the app may use the network without being asked.
+    pub online: bool,
 }
 
 impl Core {
