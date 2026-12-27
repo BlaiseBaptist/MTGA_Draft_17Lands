@@ -370,6 +370,8 @@ impl SealedSession {
             .unwrap_or_else(|| card_name.to_owned());
         if let Some(variant) = self.variants.get_mut(&self.active_variant_name) {
             variant.remove_card(&actual_name, count);
+            // Do not bring back later what the user takes out now.
+            variant.unavailable.shift_remove(&actual_name);
         }
     }
 

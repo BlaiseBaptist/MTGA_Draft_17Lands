@@ -273,6 +273,10 @@ impl MtgaApp {
                 // After a choice that fails, the event's own dataset stays.
                 if self.chosen.take_if(|(_, chosen)| *chosen == path).is_none() {
                     self.unload_dataset();
+                } else if self.core.current.is_none() {
+                    // The choice replaced the event's own load; start it again.
+                    self.notice = self.error.take();
+                    self.core.act(Action::DatasetsChanged);
                 }
             }
         }

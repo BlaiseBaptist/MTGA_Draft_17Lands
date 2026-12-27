@@ -340,3 +340,15 @@ fn a_reset_waits_for_a_download_started_after_the_question() {
     assert!(sets.join("OTJ_PremierDraft_All_Data.json").exists());
     assert!(sets.join("BLB_QuickDraft_All_Data.json").exists());
 }
+
+#[test]
+fn a_broken_choice_during_the_first_load_still_loads_the_events_dataset() {
+    let mut fixture = Fixture::drafting();
+    let broken = fixture.root.path().join("data/Sets/BLB_X_All_Data.json");
+    fs::write(&broken, "not json").unwrap();
+    let app = fixture.harness.state_mut();
+    app.unload_dataset();
+    app.core.act(Action::LoadDataset(broken));
+    fixture.wait("the error", |app| app.notice.is_some());
+    fixture.wait("the event's dataset", |app| app.core.session.has_data());
+}

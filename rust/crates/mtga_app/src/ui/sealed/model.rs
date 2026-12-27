@@ -672,6 +672,17 @@ mod tests {
         let later = restore("test", pool(), temp.path());
         let (deck, _) = later.get_active_deck_lists();
         assert_eq!(copies(&deck), 4);
+
+        // Taking the known bear out takes both out.
+        let back = Edit::Move {
+            name: "Grizzly Bears".into(),
+            from: Zone::Deck,
+            count: 1,
+        };
+        apply(&mut early, &back).unwrap();
+        assert!(save(&early, temp.path()));
+        let later = restore("test", pool(), temp.path());
+        assert_eq!(copies(&later.get_active_deck_lists().0), 2);
     }
 
     #[test]

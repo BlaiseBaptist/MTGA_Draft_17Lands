@@ -54,10 +54,9 @@ pub struct DraftSnapshot {
 /// Which draft a snapshot belongs to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DraftKey {
-    event: [String; 2],
     draft_id: String,
     transaction_id: String,
-    /// Tells drafts without ids apart.
+    /// Tells drafts without ids apart. Grows with another event or pool.
     serial: u64,
 }
 
@@ -69,17 +68,14 @@ impl DraftKey {
             (&self.transaction_id, &other.transaction_id),
         ];
         let known = || ids.iter().filter(|(a, b)| !a.is_empty() && !b.is_empty());
-        self.event == other.event
-            && known().all(|(a, b)| a == b)
-            && (known().next().is_some() || self.serial == other.serial)
+        known().all(|(a, b)| a == b) && (known().next().is_some() || self.serial == other.serial)
     }
 
     /// The key for `next`, which came after `previous` with this key.
     pub fn follow(&self, previous: &DraftSnapshot, next: &DraftSnapshot) -> Self {
-        let event = [next.set.clone(), next.event.clone()];
-        let goes_on = self.event == event && includes(&next.pool, &previous.pool);
+        let goes_on = (&next.set, &next.event) == (&previous.set, &previous.event)
+            && includes(&next.pool, &previous.pool);
         Self {
-            event,
             draft_id: next.draft_id.clone(),
             transaction_id: next.transaction_id.clone(),
             serial: self.serial + u64::from(!goes_on),
@@ -260,6 +256,13 @@ mod tests {
         ]);
         assert!(keys[0].same(&keys[1]) && keys[1].same(&keys[3]));
         assert!(!keys[1].same(&keys[2]));
+        // A set that gets its name later is still the same draft.
+        let unnamed = DraftSnapshot {
+            set: "UNKN".into(),
+            ..shot("d1", "t1", &["1"])
+        };
+        let keys = follow(&[unnamed, shot("d1", "t1", &["1"])]);
+        assert!(keys[0].same(&keys[1]));
         // Without ids, a pool that starts over is another draft.
         let keys = follow(&[
             shot("", "", &["1"]),
