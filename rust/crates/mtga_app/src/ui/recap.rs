@@ -19,8 +19,8 @@ use super::widgets::{placeholder, section_title};
 use crate::session::{ALL_DECKS, MAIN_TYPES};
 use crate::theme;
 
-/// Smaller pools get no numbers.
-const MIN_POOL: usize = 40;
+/// Smaller pools get no numbers. Three packs of 13 make the smallest full draft.
+const MIN_POOL: usize = 39;
 /// Format mean and deviation when the dataset has none.
 const DEFAULT_MEAN: f64 = 54.5;
 const DEFAULT_STD: f64 = 3.5;
@@ -613,7 +613,7 @@ mod tests {
     // test_recap_handles_empty_or_small_pools
     #[test]
     fn small_and_basic_only_pools_have_no_recap() {
-        assert!(summarize(&pool_of(39, 55.0), &Metrics(55.0, 4.0)).is_none());
+        assert!(summarize(&pool_of(MIN_POOL - 1, 55.0), &Metrics(55.0, 4.0)).is_none());
         let basics = vec![card("Island", &["Land"], 0.0, 0.0, 0.0); 45];
         assert!(summarize(&basics, &Metrics(55.0, 4.0)).is_none());
     }

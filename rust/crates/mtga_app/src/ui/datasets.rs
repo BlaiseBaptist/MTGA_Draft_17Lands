@@ -22,7 +22,8 @@ use mtga_core::limited_sets::{SetDictionary, SetInfo};
 use mtga_core::paths::Paths;
 use mtga_core::ui_progress::{self, StatusVar, UIProgress};
 use mtga_core::utils::{
-    DatasetInfo, LocalSetCache, purge_raw_cache, read_local_manifest, retrieve_local_set_list,
+    DatasetInfo, LocalSetCache, clear_set_history, purge_raw_cache, read_local_manifest,
+    retrieve_local_set_list,
 };
 use serde_json::{Value, json};
 
@@ -39,6 +40,7 @@ enum Confirm {
     Delete(String),
     ClearInactive { names: Vec<String>, live: String },
     Restore,
+    Reset,
 }
 
 struct Form {
@@ -196,6 +198,13 @@ impl DatasetsPanel {
             {
                 let removed = purge_raw_cache(&core.paths);
                 self.note = format!("Removed {removed} cached file(s).");
+            }
+            if ui
+                .add_enabled(idle && !syncing, egui::Button::new("Reset datasets"))
+                .on_hover_text("Delete every dataset and download the official ones again.")
+                .clicked()
+            {
+                self.confirm = Some(Confirm::Reset);
             }
             if syncing {
                 ui.spinner();
@@ -441,6 +450,9 @@ impl DatasetsPanel {
                 names.len()
             ),
             Confirm::Restore => "Let all deleted datasets download automatically again?".into(),
+            Confirm::Reset => "Delete every dataset, including ones you downloaded yourself, and \
+                               download the official ones again? Datasets you deleted stay deleted."
+                .into(),
         };
         let mut answer = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -464,6 +476,15 @@ impl DatasetsPanel {
                     Ok(()) => "Deleted datasets can download again.".into(),
                     Err(error) => error,
                 };
+                return;
+            }
+            Some(Confirm::Reset) => {
+                let removed = clear_set_history(&core.paths, &mut self.cache);
+                self.note = format!("Removed {removed} dataset(s).");
+                core.config.card_data.latest_dataset.clear();
+                core.save_config();
+                self.changed(core);
+                core.act(Action::SyncDatasets);
                 return;
             }
             Some(Confirm::Delete(name)) => vec![name],
