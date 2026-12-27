@@ -2,12 +2,14 @@
 //!
 //! File names look like `BLB_PremierDraft_All_Data.json`: set code, event
 //! (which may itself contain `_`, as in `EOE_ArenaDirect_Sealed_All_Data.json`),
-//! then the user group (`All` or `Top`, plus a suffix for custom files).
+//! then the user group (`All`, `Top`, `Middle` or `Bottom`, plus a suffix for
+//! custom files).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
+use mtga_core::constants::LIMITED_GROUPS_LIST;
 use mtga_core::dataset_selection::{EventSource, select_event_dataset};
 
 use crate::draft::DraftSnapshot;
@@ -39,7 +41,7 @@ pub fn parse_dataset_filename(file_name: &str) -> Option<(String, String, String
     let users_at = parts
         .iter()
         .skip(2)
-        .position(|p| matches!(*p, "All" | "Top"))
+        .position(|p| LIMITED_GROUPS_LIST.contains(p))
         .map(|i| i + 2);
     let (event, users) = match users_at {
         Some(i) => (parts[1..i].join("_"), parts[i..].join("_")),
@@ -177,6 +179,26 @@ mod tests {
                 "All_Custom-AllTime-20261105".into()
             )
         );
+    }
+
+    #[test]
+    fn every_user_group_is_recognized_and_matches_its_event() {
+        for group in LIMITED_GROUPS_LIST {
+            for users in [(*group).to_owned(), format!("{group}_Custom-1")] {
+                let name = format!("OTJ_PremierDraft_{users}_Data.json");
+                assert_eq!(
+                    parsed(&name),
+                    ("OTJ".into(), "PremierDraft".into(), users.clone())
+                );
+                let snapshot = DraftSnapshot {
+                    set: "OTJ".into(),
+                    event: "PremierDraft".into(),
+                    ..DraftSnapshot::default()
+                };
+                let files = [describe(Path::new(&name)).unwrap()];
+                assert_eq!(for_event(&files, &snapshot, ""), Some(name.into()));
+            }
+        }
     }
 
     fn file(set: &str, event: &str, users: &str) -> DatasetFile {

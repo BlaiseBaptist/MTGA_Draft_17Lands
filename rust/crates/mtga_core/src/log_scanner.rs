@@ -41,7 +41,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -71,7 +71,7 @@ use crate::set_metrics::SetMetrics;
 use crate::tier_list::{TierFolder, TierList};
 use crate::utils::{
     DatasetInfo, FileIntegrity, LocalSetCache, detect_string, json_find, normalize_color_string,
-    process_json, retrieve_local_set_list,
+    process_json, retrieve_local_set_list, write_atomic,
 };
 
 /// Python `LOG_TYPE_DRAFT`: the name of the draft-log logger.
@@ -275,6 +275,18 @@ struct DraftLogHandler {
     path: PathBuf,
     /// Opened on the first record (`FileHandler(delay=True)`).
     file: Option<File>,
+    /// Messages an earlier run wrote. The Arena log is read again after a
+    /// restart, and these must not be recorded twice.
+    recorded: HashSet<String>,
+}
+
+/// The messages in a draft log, without their time stamps.
+fn recorded_messages(path: &Path) -> HashSet<String> {
+    let bytes = fs::read(path).unwrap_or_default();
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| Some(line.split_once(">,")?.1.to_owned()))
+        .collect()
 }
 
 /// The application draft log: one file per draft, one `<ddmmYYYY HH:MM:SS>,line`
@@ -299,7 +311,11 @@ impl DraftLog {
     }
 
     fn set_handler(&mut self, path: PathBuf) {
-        self.handler = Some(DraftLogHandler { path, file: None });
+        self.handler = Some(DraftLogHandler {
+            path,
+            file: None,
+            recorded: HashSet::new(),
+        });
     }
 
     fn info(&mut self, message: &str) {
@@ -310,6 +326,7 @@ impl DraftLog {
             return;
         };
         if handler.file.is_none() {
+            handler.recorded = recorded_messages(&handler.path);
             match OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -321,6 +338,9 @@ impl DraftLog {
                     return;
                 }
             }
+        }
+        if handler.recorded.contains(message) {
+            return;
         }
         if let Some(file) = handler.file.as_mut() {
             let stamp = chrono::Local::now().format("<%d%m%Y %H:%M:%S>");
@@ -415,6 +435,9 @@ pub struct ScannerOptions {
     pub step_through: bool,
     pub retrieve_unknown: bool,
     pub db_path: Option<PathBuf>,
+    /// Keep no recovery state: neither read the saved draft nor replace it.
+    /// For past logs, which must not disturb the live draft.
+    pub transient: bool,
 }
 
 /// A recognized event: what `__check_special_event` and
@@ -440,6 +463,7 @@ pub struct ArenaScanner {
 
     pub logging_enabled: bool,
     pub step_through: bool,
+    transient: bool,
     pub set_data: Dataset,
     pub tier_folder: TierFolder,
     pub draft_type: i32,
@@ -509,6 +533,7 @@ impl ArenaScanner {
             paths: paths.clone(),
             logging_enabled: false,
             step_through: options.step_through,
+            transient: options.transient,
             set_data: Dataset::new(options.retrieve_unknown, options.db_path, paths),
             tier_folder,
             draft_type: LIMITED_TYPE_UNKNOWN,
@@ -571,6 +596,18 @@ impl ArenaScanner {
     pub fn log_enable(&mut self, enable: bool) {
         self.logging_enabled = enable;
         self.log_suspend(!enable);
+        // A draft restored from the saved state continues its own log. Its
+        // start is not a new event when the Arena log is read again.
+        if enable && self.search_offset == 0 && self.draft_log.path().is_none() {
+            let restored = self
+                .check_special_event(&self.event_string)
+                .or_else(|| self.check_standard_event(&self.event_string));
+            let set = self.draft_sets.as_ref().and_then(|s| s.first()).cloned();
+            if let (Some(event), Some(set)) = (restored, set) {
+                let id = self.current_transaction_id.clone();
+                self.new_log(&set, &event.event_type, &id);
+            }
+        }
     }
 
     /// Prevents the application from updating the draft log file.
@@ -585,6 +622,9 @@ impl ArenaScanner {
     /// Python `__new_log`: create a new draft log file.
     fn new_log(&mut self, card_set: &str, event: &str, draft_id: &str) {
         if !self.logging_enabled {
+            // Logging may be turned on later; the previous draft's file is not
+            // this one's.
+            self.draft_log.handler = None;
             return;
         }
         let log_name = format!("DraftLog_{card_set}_{event}_{draft_id}.log");
@@ -617,7 +657,7 @@ impl ArenaScanner {
     }
 
     fn try_load_state(&mut self, target_draft_id: Option<&str>) -> Result<bool, ScanError> {
-        if !self.state_file.exists() {
+        if self.transient || !self.state_file.exists() {
             return Ok(false);
         }
         let text = fs::read_to_string(&self.state_file).map_err(|e| scan_error(e.to_string()))?;
@@ -698,6 +738,9 @@ impl ArenaScanner {
 
     /// Persists the memory state to disk to survive application crashes.
     pub fn save_state(&self) {
+        if self.transient {
+            return;
+        }
         let state = json!({
             "draft_type": self.draft_type,
             "draft_sets": self.draft_sets,
@@ -720,7 +763,7 @@ impl ArenaScanner {
         });
         let result = serde_json::to_vec(&state)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| fs::write(&self.state_file, bytes).map_err(|e| e.to_string()));
+            .and_then(|bytes| write_atomic(&self.state_file, &bytes).map_err(|e| e.to_string()));
         if let Err(error) = result {
             log::error!("Failed to save draft state: {error}");
         }
@@ -732,7 +775,7 @@ impl ArenaScanner {
             self.draft_start_offset = 0;
             self.file_size = 0;
             self.current_transaction_id = String::new();
-            if self.state_file.exists() {
+            if !self.transient && self.state_file.exists() {
                 let _ = fs::remove_file(&self.state_file);
             }
             self.set_data.clear();
@@ -817,6 +860,9 @@ impl ArenaScanner {
                     event_line = line.clone();
                     self.draft_start_offset = offset;
                     self.draft_start_time = self.last_seen_timestamp.clone();
+                } else if !did.is_empty() && did == self.current_transaction_id {
+                    // Read again; the draft log may not have it yet.
+                    self.draft_log.info(line.trim());
                 }
             } else if line.contains("InternalEventName") && line.contains("CardPool") {
                 // Deck recovery line.
@@ -915,6 +961,24 @@ impl ArenaScanner {
         self.number_of_players = matched.number_of_players;
         self.save_state();
         (true, matched.event_type, draft_id)
+    }
+
+    /// Name the current event's set again, after the set list grew. The draft
+    /// itself stays. Returns whether the set changed.
+    pub fn name_set_again(&mut self) -> bool {
+        let Some(matched) = self
+            .check_special_event(&self.event_string)
+            .or_else(|| self.check_standard_event(&self.event_string))
+        else {
+            return false;
+        };
+        let sets = Some(matched.sets);
+        if self.draft_sets == sets {
+            return false;
+        }
+        self.draft_sets = sets;
+        self.save_state();
+        true
     }
 
     fn check_special_event(&self, event_name: &str) -> Option<EventMatch> {
@@ -2040,6 +2104,77 @@ mod tests {
         );
         assert!(scanner.taken_cards.is_empty());
         assert_eq!(scanner.retrieve_current_pack_and_pick(), (1, 1));
+    }
+
+    const JOIN: &str = "[UnityCrossThreadLogger]==> Event_Join {\"id\":\"t1\",\"EventName\":\"PremierDraft_OTJ_20240416\"}\n";
+
+    fn pack(pick: u8) -> String {
+        format!(
+            "[UnityCrossThreadLogger]Draft.Notify {{\"draftId\":\"d1\",\"SelfPack\":1,\"SelfPick\":{pick},\"PackCards\":\"{pick}1,{pick}2\"}}\n"
+        )
+    }
+
+    fn scan(paths: &Paths) -> ArenaScanner {
+        let mut scanner = scanner(paths);
+        scanner.log_enable(true);
+        scanner.draft_start_search();
+        scanner.draft_data_search();
+        scanner
+    }
+
+    #[test]
+    fn a_restart_keeps_recording_the_same_draft_without_repeats() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path(), temp.path());
+        let arena = temp.path().join("Player.log");
+        fs::write(&arena, JOIN.to_owned() + &pack(1)).unwrap();
+        let first = scan(&paths);
+        let log = first.draft_log.path().unwrap().to_path_buf();
+        drop(first);
+
+        fs::write(&arena, JOIN.to_owned() + &pack(1) + &pack(2)).unwrap();
+        assert_eq!(scan(&paths).draft_log.path(), Some(log.as_path()));
+        let recorded = fs::read_to_string(&log).unwrap();
+        let messages: Vec<&str> = recorded
+            .lines()
+            .map(|line| line.split_once(">,").unwrap().1)
+            .collect();
+        assert_eq!(messages, [JOIN.trim(), pack(1).trim(), pack(2).trim()]);
+
+        // Arena restarted, so the start of the draft is gone from its log.
+        fs::write(&arena, pack(3)).unwrap();
+        scan(&paths);
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(recorded.ends_with(&pack(3)));
+        assert_eq!(recorded.lines().count(), 4);
+
+        // The start is recorded even when the file was removed meanwhile.
+        fs::remove_file(&log).unwrap();
+        fs::write(&arena, JOIN.to_owned() + &pack(1)).unwrap();
+        scan(&paths);
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 2);
+    }
+
+    #[test]
+    fn a_transient_scanner_leaves_the_saved_draft_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = Paths::new(temp.path(), temp.path());
+        fs::write(temp.path().join("Player.log"), JOIN.to_owned() + &pack(1)).unwrap();
+        let live = scan(&paths);
+        let saved = fs::read(&live.state_file).unwrap();
+
+        let past = temp.path().join("DraftLog_BLB_QuickDraft_x.log");
+        fs::write(&past, JOIN.replace("OTJ", "BLB").replace("t1", "t2")).unwrap();
+        let options = ScannerOptions {
+            transient: true,
+            ..ScannerOptions::default()
+        };
+        let mut scanner = ArenaScanner::new(past, SetDictionary::default(), &paths, options);
+        assert!(scanner.event_string.is_empty());
+        assert!(scanner.draft_start_search());
+        scanner.draft_data_search();
+        scanner.clear_draft(true);
+        assert_eq!(fs::read(&live.state_file).unwrap(), saved);
     }
 
     #[test]

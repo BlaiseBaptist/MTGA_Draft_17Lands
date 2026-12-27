@@ -2,8 +2,8 @@
 //! a slow set-list download cannot block the window. The Arena log is only
 //! read, never written.
 
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -21,9 +21,6 @@ use crate::draft::{DraftSnapshot, DraftStatus};
 const POLL: Duration = Duration::from_millis(500);
 /// While the log is missing, look for it again every this many polls.
 const REDISCOVER_POLLS: u32 = 20;
-/// Lines that start a draft (or restore a pool), as in Python's
-/// `_check_live_log_for_draft`.
-const DRAFT_ACTIVITY: &[&str] = &["Event_Join", "EventJoin", "BotDraft", "\"CardPool\":["];
 
 /// The scanner's code for an event whose set it could not tell.
 const UNKNOWN_SET: &str = "UNKN";
@@ -63,8 +60,10 @@ enum Event {
 /// Requests from the window.
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Show this log: Arena's or a past draft log.
+    /// Show this log, usually a past draft's.
     Open(PathBuf),
+    /// Back to Arena's log.
+    Live,
     /// Arena's log moved (Settings).
     LiveLog(PathBuf),
     /// Forget the draft and read the log again from the start.
@@ -222,158 +221,27 @@ impl Stamp {
     }
 }
 
-/// Watches Arena's log while a past draft is on screen.
-struct Tail {
-    offset: u64,
-}
-
-impl Tail {
-    fn at_end(path: &Path) -> Self {
-        Self {
-            offset: fs::metadata(path).map_or(0, |meta| meta.len()),
-        }
-    }
-
-    /// Whether new lines show a draft starting.
-    fn draft_started(&mut self, path: &Path) -> io::Result<bool> {
-        let len = fs::metadata(path)?.len();
-        if len == self.offset {
-            return Ok(false);
-        }
-        if len < self.offset {
-            self.offset = 0; // Arena restarted and truncated its log.
-        }
-        let mut reader = BufReader::new(File::open(path)?);
-        reader.seek(SeekFrom::Start(self.offset))?;
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let read = reader.read_until(b'\n', &mut line)?;
-            if line.last() != Some(&b'\n') {
-                return Ok(false); // The rest of this line is still coming.
-            }
-            self.offset += read as u64;
-            let text = String::from_utf8_lossy(&line);
-            if DRAFT_ACTIVITY.iter().any(|key| text.contains(key)) {
-                return Ok(true);
-            }
-        }
-    }
-}
-
-struct LogReader {
+/// A log and the scanner reading it.
+struct Source {
     scanner: ArenaScanner,
-    live_log: PathBuf,
-    rediscover: bool,
-    missing_polls: u32,
-    draft_log: bool,
-    tail: Tail,
     stamp: Option<Stamp>,
-    last_error: Option<String>,
-    last_update: Option<Update>,
+    missing: bool,
 }
 
-impl LogReader {
-    fn new(config: Config, sets: SetDictionary) -> Self {
-        let mut scanner = ArenaScanner::new(
-            config.log.clone(),
-            sets,
-            &config.paths,
-            ScannerOptions::default(),
-        );
-        scanner.log_enable(config.draft_log);
+impl Source {
+    fn new(scanner: ArenaScanner) -> Self {
         Self {
             scanner,
-            tail: Tail::at_end(&config.log),
-            live_log: config.log,
-            rediscover: config.rediscover,
-            missing_polls: 0,
-            draft_log: config.draft_log,
             stamp: None,
-            last_error: None,
-            last_update: None,
+            missing: false,
         }
     }
 
-    fn is_past_log(&self) -> bool {
-        self.scanner.arena_file != self.live_log
-    }
-
-    fn handle(&mut self, command: Command) {
-        match command {
-            Command::Open(path) => self.open(path),
-            Command::LiveLog(path) => {
-                self.rediscover = false;
-                self.live_log.clone_from(&path);
-                self.open(path);
-            }
-            Command::Rescan => {
-                self.scanner.clear_draft(true);
-                self.restart();
-            }
-            Command::DraftLog(enabled) => {
-                self.draft_log = enabled;
-                let past = self.is_past_log();
-                self.scanner.log_enable(enabled && !past);
-            }
-            Command::KnownSets(codes) => {
-                let before = self.scanner.set_list.data.len();
-                add_sets(&mut self.scanner.set_list, &codes);
-                // A set we could not name before may be the current event's.
-                let set = self.scanner.retrieve_current_limited_event().0;
-                let unknown = set.is_empty() || set == UNKNOWN_SET;
-                if self.scanner.set_list.data.len() != before && unknown {
-                    self.handle(Command::Rescan);
-                }
-            }
-        }
-    }
-
-    fn open(&mut self, path: PathBuf) {
-        self.tail = Tail::at_end(&self.live_log);
-        self.scanner.set_arena_file(path);
-        let past = self.is_past_log();
-        self.scanner.log_enable(self.draft_log && !past);
-        self.restart();
-    }
-
-    fn restart(&mut self) {
-        self.stamp = None;
-        self.last_error = None;
-        self.last_update = None;
-    }
-
-    /// With no draft in Arena's log, switch to the newest recorded one.
-    fn open_latest_draft(&mut self) -> Option<Update> {
-        if self.scanner.draft_type != LIMITED_TYPE_UNKNOWN
-            || !self.scanner.retrieve_current_limited_event().0.is_empty()
-        {
-            return None;
-        }
-        let logs = appdata::draft_logs(&self.scanner.paths.draft_log_folder());
-        let (latest, _) = logs.into_iter().next()?;
-        self.open(latest);
-        self.poll()
-    }
-
-    fn poll(&mut self) -> Option<Update> {
-        if self.is_past_log() {
-            match self.tail.draft_started(&self.live_log) {
-                Ok(true) => {
-                    log::info!("A draft started in Arena; leaving the past draft.");
-                    self.open(self.live_log.clone());
-                }
-                Ok(false) => {}
-                Err(error) => log::debug!("Arena log: {error}"),
-            }
-        }
-        let stamp = match Stamp::read(&self.scanner.arena_file) {
-            Ok(stamp) => stamp,
-            Err(error) => return self.log_missing(&error),
-        };
-        let recovered = self.last_error.take().is_some();
-        if !recovered && self.stamp.as_ref() == Some(&stamp) {
-            return None;
+    /// Read what is new; `false` when the file did not change.
+    fn read(&mut self) -> io::Result<bool> {
+        let stamp = Stamp::read(&self.scanner.arena_file).inspect_err(|_| self.missing = true)?;
+        if !std::mem::take(&mut self.missing) && self.stamp.as_ref() == Some(&stamp) {
+            return Ok(false);
         }
         if self
             .stamp
@@ -385,33 +253,179 @@ impl LogReader {
         self.stamp = Some(stamp);
         self.scanner.draft_start_search();
         self.scanner.draft_data_search();
-        self.emit(self.update())
+        Ok(true)
     }
 
-    fn log_missing(&mut self, error: &io::Error) -> Option<Update> {
-        if self.rediscover && !self.is_past_log() {
-            if self.missing_polls.is_multiple_of(REDISCOVER_POLLS) {
-                let found = search_arena_log_locations(&Environment::current(), None, None, false);
-                if !found.is_empty() && self.live_log != Path::new(&found) {
-                    self.live_log = found.into();
-                    self.open(self.live_log.clone());
-                    return self.poll();
+    /// Forget the draft; the next [`Self::read`] starts at the beginning.
+    fn restart(&mut self) {
+        self.scanner.clear_draft(true);
+        self.stamp = None;
+    }
+
+    /// The draft in this log, `None` without one.
+    fn draft(&self) -> Option<[String; 3]> {
+        let scanner = &self.scanner;
+        (scanner.draft_type != LIMITED_TYPE_UNKNOWN).then(|| {
+            [
+                &scanner.event_string,
+                &scanner.current_transaction_id,
+                &scanner.current_draft_id,
+            ]
+            .map(String::clone)
+        })
+    }
+
+    /// Whether this names a set the scanner could not tell before.
+    fn add_sets(&mut self, codes: &[String]) -> bool {
+        add_sets(&mut self.scanner.set_list, codes);
+        let unknown = self.scanner.retrieve_current_limited_event().0 == UNKNOWN_SET;
+        unknown && self.scanner.name_set_again()
+    }
+}
+
+struct LogReader {
+    /// Arena's log. It is followed, recorded and saved for recovery also while
+    /// a past draft is on screen.
+    live: Source,
+    past: Option<Source>,
+    rediscover: bool,
+    missing_polls: u32,
+    /// Another log is on screen since the last update.
+    switched: bool,
+    last_update: Option<Update>,
+}
+
+impl LogReader {
+    fn new(config: Config, sets: SetDictionary) -> Self {
+        let mut scanner =
+            ArenaScanner::new(config.log, sets, &config.paths, ScannerOptions::default());
+        scanner.log_enable(config.draft_log);
+        Self {
+            live: Source::new(scanner),
+            past: None,
+            rediscover: config.rediscover,
+            missing_polls: 0,
+            switched: false,
+            last_update: None,
+        }
+    }
+
+    fn handle(&mut self, command: Command) {
+        match command {
+            Command::Open(path) => self.open(path),
+            Command::Live => self.show(None),
+            Command::LiveLog(path) => {
+                self.rediscover = false;
+                if self.live.scanner.arena_file != path {
+                    self.live.scanner.set_arena_file(path);
+                    self.live.stamp = None;
+                }
+                self.show(None);
+            }
+            Command::Rescan => {
+                self.past.as_mut().unwrap_or(&mut self.live).restart();
+                self.switched = true;
+            }
+            Command::DraftLog(enabled) => self.live.scanner.log_enable(enabled),
+            Command::KnownSets(codes) => {
+                for source in [Some(&mut self.live), self.past.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.switched |= source.add_sets(&codes);
                 }
             }
-            self.missing_polls += 1;
         }
-        let note = if self.scanner.arena_file.as_os_str().is_empty() {
-            "Arena log not found. Start Arena, or set the path in File > Preferences.".to_owned()
-        } else {
-            format!("Waiting for the Arena log: {error}")
+    }
+
+    fn open(&mut self, path: PathBuf) {
+        let live = &self.live.scanner;
+        if path == live.arena_file {
+            self.show(None);
+            return;
+        }
+        // A scanner of its own, so the live draft and its saved state stay.
+        let options = ScannerOptions {
+            transient: true,
+            ..ScannerOptions::default()
         };
-        if self.last_error.as_ref() == Some(&note) {
+        let past = ArenaScanner::new(path, live.set_list.clone(), &live.paths, options);
+        self.show(Some(Source::new(past)));
+    }
+
+    fn show(&mut self, past: Option<Source>) {
+        self.past = past;
+        self.switched = true;
+    }
+
+    /// With no draft in Arena's log, switch to the newest recorded one.
+    fn open_latest_draft(&mut self) -> Option<Update> {
+        if self.live.draft().is_some()
+            || !self
+                .live
+                .scanner
+                .retrieve_current_limited_event()
+                .0
+                .is_empty()
+        {
             return None;
         }
-        self.last_error = Some(note.clone());
+        let logs = appdata::draft_logs(&self.live.scanner.paths.draft_log_folder());
+        let (latest, _) = logs.into_iter().next()?;
+        self.open(latest);
+        self.poll()
+    }
+
+    fn poll(&mut self) -> Option<Update> {
+        let before = self.live.draft();
+        let mut read = self.live.read();
+        if read.is_err() && self.find_log() {
+            read = self.live.read();
+        }
+        let draft = self.live.draft();
+        if self.past.is_some() && draft.is_some() && draft != before {
+            log::info!("A draft started in Arena; leaving the past draft.");
+            self.show(None);
+        }
+        if let Some(past) = &mut self.past {
+            read = past.read();
+        }
+        let switched = std::mem::take(&mut self.switched);
+        let note = match read {
+            Ok(false) if !switched => return None,
+            Ok(_) => None,
+            Err(_) if self.shown().arena_file.as_os_str().is_empty() => Some(
+                "Arena log not found. Start Arena, or set the path in File > Preferences."
+                    .to_owned(),
+            ),
+            Err(error) => Some(format!("Waiting for the Arena log: {error}")),
+        };
         let mut update = self.update();
-        update.note = Some(note);
+        update.note = note;
         self.emit(update)
+    }
+
+    /// Look for a missing Arena log again, every now and then.
+    fn find_log(&mut self) -> bool {
+        if !self.rediscover {
+            return false;
+        }
+        let due = self.missing_polls.is_multiple_of(REDISCOVER_POLLS);
+        self.missing_polls += 1;
+        if !due {
+            return false;
+        }
+        let found = search_arena_log_locations(&Environment::current(), None, None, false);
+        if found.is_empty() || self.live.scanner.arena_file == Path::new(&found) {
+            return false;
+        }
+        // Not `set_arena_file`: that forgets the draft saved for recovery.
+        self.live.scanner.arena_file = found.into();
+        true
+    }
+
+    fn shown(&self) -> &ArenaScanner {
+        &self.past.as_ref().unwrap_or(&self.live).scanner
     }
 
     fn emit(&mut self, update: Update) -> Option<Update> {
@@ -423,7 +437,7 @@ impl LogReader {
     }
 
     fn update(&self) -> Update {
-        let scanner = &self.scanner;
+        let scanner = self.shown();
         let (pack_number, pick_number) = scanner.retrieve_current_pack_and_pick();
         let (set, event) = scanner.retrieve_current_limited_event();
         // Use exact pack/pick history, not the reused wheel slot. The slot can
@@ -465,7 +479,7 @@ impl LogReader {
             players: scanner.number_of_players as i64,
             cards_per_pick: scanner.cards_per_pick() as i64,
             log: scanner.arena_file.clone(),
-            is_past_log: self.is_past_log(),
+            is_past_log: self.past.is_some(),
             note: None,
         }
     }
@@ -575,6 +589,57 @@ mod tests {
         assert_eq!(fs::read_to_string(&past).unwrap(), [JOIN, PACK].concat());
     }
 
+    const PICK: &str = "[UnityCrossThreadLogger]==> Event_PlayerDraftMakePick {\"DraftId\":\"d1\",\"Pack\":1,\"Pick\":1,\"GrpId\":123}\n";
+
+    #[test]
+    fn a_look_at_a_past_draft_keeps_the_live_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("Player.log");
+        fs::write(&log, [JOIN, PACK, PICK].concat()).unwrap();
+        reader(temp.path(), &log).poll();
+        // Arena restarted, so the pick is only in the saved state.
+        fs::write(&log, "nothing\n").unwrap();
+        let logs = temp.path().join("data/Logs");
+        let past = logs.join("DraftLog_BLB_PremierDraft_t0.log");
+        fs::write(&past, JOIN.replace("OTJ", "BLB")).unwrap();
+
+        let mut reader = reader(temp.path(), &log);
+        assert_eq!(reader.poll().unwrap().snapshot.pool, ["123"]);
+        reader.handle(Command::Open(past.clone()));
+        let update = reader.poll().unwrap();
+        assert!(update.is_past_log && update.snapshot.pool.is_empty());
+        assert!(reader.poll().is_none());
+        // The live draft goes on without taking over the window.
+        append(&log, &PACK.replace("\"SelfPick\":1", "\"SelfPick\":2"));
+        assert!(reader.poll().is_none());
+        reader.handle(Command::Live);
+        let update = reader.poll().unwrap();
+        assert!(!update.is_past_log);
+        assert_eq!(update.snapshot.pool, ["123"]);
+        assert_eq!(update.snapshot.pick_number, 2);
+    }
+
+    #[test]
+    fn a_rotated_log_with_a_new_draft_replaces_the_past_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("Player.log");
+        fs::write(&log, "nothing\n").unwrap();
+        let past = temp.path().join("DraftLog_OTJ_PremierDraft_d0.log");
+        fs::write(&past, [JOIN, PACK].concat()).unwrap();
+        let mut reader = reader(temp.path(), &log);
+        reader.handle(Command::Open(past));
+        assert!(reader.poll().unwrap().is_past_log);
+
+        // The new log is longer, and its draft starts before the old end.
+        let replacement = temp.path().join("replacement");
+        let text = [&JOIN.replace("t1", "t2"), PACK, &"more\n".repeat(50)].concat();
+        fs::write(&replacement, text).unwrap();
+        fs::rename(replacement, &log).unwrap();
+        let update = reader.poll().unwrap();
+        assert!(!update.is_past_log);
+        assert_eq!(update.snapshot.transaction_id, "t2");
+    }
+
     #[test]
     fn a_dataset_name_does_not_duplicate_a_listed_set() {
         let mut sets = SetDictionary::default();
@@ -591,7 +656,13 @@ mod tests {
         fs::write(&log, JOIN.replace("OTJ", "ZZZZZ")).unwrap();
         let mut reader = reader(temp.path(), &log);
         reader.poll();
+        append(&log, PACK);
+        append(&log, PICK);
+        assert_eq!(reader.poll().unwrap().snapshot.set, UNKNOWN_SET);
         reader.handle(Command::KnownSets(vec!["ZZZZZ".into()]));
-        assert_eq!(reader.poll().unwrap().snapshot.set, "ZZZZZ");
+        let snapshot = reader.poll().unwrap().snapshot;
+        assert_eq!(snapshot.set, "ZZZZZ");
+        assert_eq!(snapshot.pool, ["123"]);
+        assert!(reader.poll().is_none());
     }
 }

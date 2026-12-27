@@ -57,20 +57,33 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// Create `dir`, importing `python` when `dir` is new. Refuses a folder that
-/// is, contains, or sits inside the Python app's. Returns whether data was
-/// imported.
+/// is, contains, or sits inside the Python app's, or has links into it.
+/// Returns whether data was imported.
 pub fn prepare(dir: &Path, python: &Path) -> Result<bool, String> {
     let fail = |error: io::Error| format!("data folder {}: {error}", dir.display());
     let target = resolve(dir).map_err(fail)?;
-    if let Ok(python) = resolve(python)
-        && (target.starts_with(&python) || python.starts_with(&target))
-    {
+    let python_root = resolve(python).ok();
+    let overlaps = |path: &Path| {
+        python_root
+            .as_ref()
+            .is_some_and(|python| path.starts_with(python) || python.starts_with(path))
+    };
+    if overlaps(&target) {
         return Err(format!(
             "{} overlaps the Python app's data folder; choose another --data-dir",
             dir.display()
         ));
     }
     if target.exists() {
+        for link in links(&target).map_err(fail)? {
+            let safe = resolve(&link).is_ok_and(|to| !overlaps(&to));
+            if !safe {
+                return Err(format!(
+                    "{} is broken or leads into the Python app's data folder; remove that link",
+                    link.display()
+                ));
+            }
+        }
         return Ok(false);
     }
     let parent = target.parent().ok_or("data folder has no parent")?;
@@ -88,6 +101,31 @@ pub fn prepare(dir: &Path, python: &Path) -> Result<bool, String> {
     import(python, staging.path()).map_err(fail)?;
     fs::rename(staging.keep(), &target).map_err(fail)?;
     Ok(true)
+}
+
+/// The symbolic links in `dir` and its folders. The app writes no deeper,
+/// except for cached card images.
+fn links(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut links = Vec::new();
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            links.push(entry.path());
+        } else if kind.is_dir() {
+            folders.push(entry.path());
+        }
+    }
+    for folder in folders {
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_symlink() {
+                links.push(entry.path());
+            }
+        }
+    }
+    Ok(links)
 }
 
 fn import(python: &Path, into: &Path) -> io::Result<()> {
@@ -207,6 +245,29 @@ mod tests {
         for dir in [&python, &alias, &alias.join("inner"), &root.path().into()] {
             assert!(prepare(dir, &python).is_err(), "{}", dir.display());
         }
+    }
+
+    #[test]
+    fn refuses_links_into_the_python_folder() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let python = python_app(root.path());
+        let dir = root.path().join("own");
+        fs::create_dir_all(dir.join("Temp")).unwrap();
+        for (link, to) in [
+            ("Sets", python.join("Sets")),
+            ("config.json", python.join("config.json")),
+            ("Temp/state", python.join("Temp/active_draft_state.json")),
+            ("Logs", root.path().join("gone")),
+        ] {
+            symlink(to, dir.join(link)).unwrap();
+            assert!(prepare(&dir, &python).is_err(), "{link}");
+            fs::remove_file(dir.join(link)).unwrap();
+        }
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, dir.join("Sets")).unwrap();
+        assert_eq!(prepare(&dir, &python), Ok(false));
     }
 
     #[test]

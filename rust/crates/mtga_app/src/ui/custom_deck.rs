@@ -1,7 +1,6 @@
 //! The Custom Deck tab: build a deck by hand from the pool. [`DeckEdit`] is the
 //! model; the panel only draws it and simulates it on a worker.
 
-use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use eframe::egui::{
@@ -28,6 +27,7 @@ use super::deck_view::{
     side_by_side, total,
 };
 use super::widgets::placeholder;
+use crate::draft::{DraftKey, includes};
 use crate::session::ALL_DECKS;
 use crate::theme;
 
@@ -63,6 +63,7 @@ impl Side {
 struct DeckEdit {
     deck: Vec<Card>,
     sideboard: Vec<Card>,
+    draft: DraftKey,
     /// Ids of the drafted cards already accounted for.
     known: Vec<String>,
     /// How many of those ids had a card; the rest get their names later.
@@ -90,19 +91,6 @@ fn add(cards: &mut Vec<Card>, card: &Card, count: i64) {
     }
 }
 
-/// Whether `ids` holds every id of `earlier`, copies counted.
-fn includes(ids: &[String], earlier: &[String]) -> bool {
-    let mut left: HashMap<&str, usize> = HashMap::new();
-    for id in ids {
-        *left.entry(id).or_default() += 1;
-    }
-    earlier.iter().all(|id| {
-        left.get_mut(id.as_str())
-            .and_then(|count| count.checked_sub(1).map(|rest| *count = rest))
-            .is_some()
-    })
-}
-
 impl DeckEdit {
     fn cards(&mut self, side: Side) -> &mut Vec<Card> {
         match side {
@@ -128,11 +116,13 @@ impl DeckEdit {
 
     /// Python's `refresh`: new picks go to the sideboard and the user's deck
     /// stays. Another draft starts over.
-    fn follow_pool(&mut self, ids: &[String], taken: &[Card]) {
-        if !self.adopt && self.known == ids && self.named == taken.len() {
+    fn follow_pool(&mut self, draft: &DraftKey, ids: &[String], taken: &[Card]) {
+        let same_draft = self.draft.same(draft);
+        self.draft.clone_from(draft);
+        if !self.adopt && same_draft && self.known == ids && self.named == taken.len() {
             return;
         }
-        let same_draft = !self.known.is_empty() && includes(ids, &self.known);
+        let same_draft = same_draft && !self.known.is_empty() && includes(ids, &self.known);
         self.known = ids.to_vec();
         self.named = taken.len();
         if std::mem::take(&mut self.adopt) {
@@ -352,7 +342,8 @@ impl CustomDeckPanel {
     /// Bring the deck, its drawing and the simulation up to date.
     fn update(&mut self, core: &Core) {
         let taken = &core.analysis.taken;
-        self.edit.follow_pool(&core.snapshot.pool, taken);
+        self.edit
+            .follow_pool(&core.draft, &core.snapshot.pool, taken);
         if std::mem::take(&mut self.stale_cards) {
             let dataset = core.session.dataset();
             self.edit.refresh_cards(|name| {
@@ -682,10 +673,14 @@ mod tests {
     fn new_picks_go_to_the_sideboard() {
         let mut edit = DeckEdit::default();
         let pick = |name| spell(name, 1);
-        edit.follow_pool(&ids(&["1"]), &[pick("A")]);
+        edit.follow_pool(&DraftKey::default(), &ids(&["1"]), &[pick("A")]);
         edit.move_card(Side::Sideboard, "A", 1);
         edit.add_basic("G");
-        edit.follow_pool(&ids(&["1", "1", "2"]), &[pick("A"), pick("A"), pick("B")]);
+        edit.follow_pool(
+            &DraftKey::default(),
+            &ids(&["1", "1", "2"]),
+            &[pick("A"), pick("A"), pick("B")],
+        );
         assert_eq!(names(&edit.deck), [("A", 1), ("Forest", 1)]);
         assert_eq!(names(&edit.sideboard), [("A", 1), ("B", 1)]);
     }
@@ -695,12 +690,12 @@ mod tests {
         let mut edit = DeckEdit::default();
         let pool = ids(&["1", "2"]);
         let taken = [spell("A", 1), spell("B", 1)];
-        edit.follow_pool(&pool, &taken);
+        edit.follow_pool(&DraftKey::default(), &pool, &taken);
         edit.move_card(Side::Sideboard, "B", 1);
         // The dataset is replaced and does not know card 2 yet.
-        edit.follow_pool(&pool, &taken[..1]);
+        edit.follow_pool(&DraftKey::default(), &pool, &taken[..1]);
         assert_eq!(names(&edit.deck), [("B", 1)]);
-        edit.follow_pool(&pool, &taken);
+        edit.follow_pool(&DraftKey::default(), &pool, &taken);
         assert_eq!(names(&edit.deck), [("B", 1)]);
         assert_eq!(names(&edit.sideboard), [("A", 1)]);
     }
@@ -708,13 +703,21 @@ mod tests {
     #[test]
     fn another_draft_starts_over() {
         let mut edit = DeckEdit::default();
-        edit.follow_pool(&ids(&["1", "1"]), &[spell("A", 1), spell("A", 1)]);
+        edit.follow_pool(
+            &DraftKey::default(),
+            &ids(&["1", "1"]),
+            &[spell("A", 1), spell("A", 1)],
+        );
         edit.move_card(Side::Sideboard, "A", 2);
         // The tab was hidden while the old draft ended; one copy is not two.
-        edit.follow_pool(&ids(&["1", "3"]), &[spell("A", 1), spell("C", 1)]);
+        edit.follow_pool(
+            &DraftKey::default(),
+            &ids(&["1", "3"]),
+            &[spell("A", 1), spell("C", 1)],
+        );
         assert!(edit.deck.is_empty());
         assert_eq!(names(&edit.sideboard), [("A", 1), ("C", 1)]);
-        edit.follow_pool(&[], &[]);
+        edit.follow_pool(&DraftKey::default(), &[], &[]);
         assert!(edit.sideboard.is_empty());
     }
 
@@ -725,14 +728,14 @@ mod tests {
         let copies = vec![spell("New", 1), spell("New", 1)];
         edit.import(copies, vec![spell("Side", 1)]);
         let pool = ids(&["7"]);
-        edit.follow_pool(&pool, &[spell("Elsewhere", 1)]);
-        edit.follow_pool(&pool, &[spell("Elsewhere", 1)]);
+        edit.follow_pool(&DraftKey::default(), &pool, &[spell("Elsewhere", 1)]);
+        edit.follow_pool(&DraftKey::default(), &pool, &[spell("Elsewhere", 1)]);
         assert_eq!(names(&edit.deck), [("New", 2)]);
         assert_eq!(names(&edit.sideboard), [("Side", 1)]);
         // Without a draft the imported deck stays as well.
         edit.import(vec![spell("Practice", 1)], vec![]);
-        edit.follow_pool(&[], &[]);
-        edit.follow_pool(&[], &[]);
+        edit.follow_pool(&DraftKey::default(), &[], &[]);
+        edit.follow_pool(&DraftKey::default(), &[], &[]);
         assert_eq!(names(&edit.deck), [("Practice", 1)]);
     }
 
@@ -866,6 +869,7 @@ mod tests {
                 current: None,
                 session: Session::empty(&paths, None),
                 snapshot: DraftSnapshot::default(),
+                draft: DraftKey::default(),
                 analysis: Analysis::default(),
                 images: ImageCache::new(&ctx, dir.path().to_owned()),
                 actions: Vec::new(),

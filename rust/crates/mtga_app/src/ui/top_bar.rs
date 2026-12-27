@@ -1,7 +1,5 @@
 //! Top bar: draft status, draft history, dataset and deck-filter selectors.
 
-use std::path::PathBuf;
-
 use chrono::{DateTime, Local};
 use eframe::egui::{self, ComboBox, RichText, Ui};
 use mtga_core::constants::{
@@ -157,14 +155,13 @@ impl MtgaApp {
             let set = self.core.set_name(&self.core.snapshot.set);
             format!("Live: {}", if set.is_empty() { "Arena" } else { set })
         };
-        let mut open: Option<PathBuf> = None;
+        let mut open = None;
         ComboBox::from_id_salt("history")
             .selected_text(current)
             .width(230.0)
             .show_ui(ui, |ui| {
-                let live = &self.core.config.settings.arena_log_location;
-                if !live.is_empty() && ui.selectable_label(!past, "Live: Arena").clicked() {
-                    open = Some(live.into());
+                if ui.selectable_label(!past, "Live: Arena").clicked() {
+                    open = Some(Command::Live);
                 }
                 for (path, modified) in appdata::draft_logs(&self.core.paths.draft_log_folder()) {
                     let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -172,12 +169,12 @@ impl MtgaApp {
                     let label = format!("{} ({time})", draft_log_title(&name));
                     let selected = past && self.update.log == path;
                     if ui.selectable_label(selected, label).clicked() {
-                        open = Some(path);
+                        open = Some(Command::Open(path));
                     }
                 }
             });
-        if let Some(path) = open {
-            self.core.act(Action::Log(Command::Open(path)));
+        if let Some(command) = open {
+            self.core.act(Action::Log(command));
         }
     }
 

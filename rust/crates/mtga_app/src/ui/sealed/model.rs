@@ -96,7 +96,7 @@ pub fn restore(id: &str, pool: Vec<Card>, temp: &Path) -> SealedSession {
         session
     });
     ensure_active(&mut session);
-    let unused = |deck: &SealedVariant| deck.main_deck_counts.is_empty();
+    let unused = SealedVariant::is_empty;
     if session.active_variant_name != FIRST_DECK
         && session.variants.get(FIRST_DECK).is_some_and(unused)
     {
@@ -135,6 +135,9 @@ pub fn apply(session: &mut SealedSession, edit: &Edit) -> Result<(), String> {
         Edit::Clear => {
             for card in session.get_active_deck_lists().0 {
                 session.move_to_sideboard(card.name_or_empty(), card.count_or_one());
+            }
+            if let Some(deck) = session.variants.get_mut(&session.active_variant_name) {
+                deck.unavailable.clear();
             }
         }
         Edit::AddAll => {
@@ -643,6 +646,32 @@ mod tests {
         assert!(broken.save_session(temp.path()));
         let mut restored = restore("test", pool(), temp.path());
         assert!(put(&mut restored, "Shock", 1).is_ok());
+    }
+
+    #[test]
+    fn a_pool_with_unknown_cards_keeps_the_saved_deck() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut full = session(pool());
+        put(&mut full, "Shock", 1).unwrap();
+        put(&mut full, "Grizzly Bears", 2).unwrap();
+        assert!(save(&full, temp.path()));
+
+        // One bear and Shock have no names yet.
+        let mut partial = pool();
+        partial.retain(|card| card.name_or_empty() != "Shock");
+        for card in &mut partial {
+            if card.name_or_empty() == "Grizzly Bears" {
+                card.count = Some(1);
+            }
+        }
+        let mut early = restore("test", partial, temp.path());
+        assert_eq!(copies(&early.get_active_deck_lists().0), 1);
+        put(&mut early, "Island", 1).unwrap();
+        assert!(save(&early, temp.path()));
+
+        let later = restore("test", pool(), temp.path());
+        let (deck, _) = later.get_active_deck_lists();
+        assert_eq!(copies(&deck), 4);
     }
 
     #[test]

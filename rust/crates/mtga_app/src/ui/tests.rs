@@ -293,3 +293,50 @@ fn a_finished_draft_shows_the_recap() {
     fixture.harness.run_steps(3);
     assert!(fixture.harness.query_by_label("Draft Completed").is_some());
 }
+
+#[test]
+fn a_broken_dataset_shows_no_numbers_of_the_previous_event() {
+    let mut fixture = Fixture::drafting();
+    let broken = fixture
+        .root
+        .path()
+        .join("data/Sets/BLB_QuickDraft_All_Data.json");
+    fs::write(&broken, "not json").unwrap();
+
+    // Chosen by hand, it changes nothing.
+    let app = fixture.harness.state_mut();
+    app.core.act(Action::LoadDataset(broken.clone()));
+    fixture.wait("the error", |app| app.error.is_some());
+    assert!(fixture.app().core.session.has_data());
+
+    let next = log_text().replace("OTJ", "BLB").replace("Premier", "Quick");
+    fixture.append(&next.replace("d1", "d2").replace("t1", "t2"));
+    fixture.wait("the next event", |app| {
+        app.core.snapshot.set == "BLB" && app.loading.is_none()
+    });
+    assert!(!fixture.app().core.session.has_data());
+    assert!(fixture.app().error.is_some());
+
+    // A repaired file loads by itself.
+    write_dataset(broken.parent().unwrap(), "BLB_QuickDraft_All_Data.json");
+    fixture
+        .harness
+        .state_mut()
+        .core
+        .act(Action::DatasetsChanged);
+    fixture.wait("the repaired dataset", |app| app.core.session.has_data());
+    assert!(fixture.app().error.is_none());
+}
+
+#[test]
+fn a_reset_waits_for_a_download_started_after_the_question() {
+    let mut fixture = Fixture::drafting();
+    fixture.click("Datasets");
+    fixture.click("Reset datasets");
+    let (_running, events) = mpsc::channel();
+    fixture.harness.state_mut().syncing = Some(events);
+    fixture.click("Yes");
+    let sets = fixture.root.path().join("data/Sets");
+    assert!(sets.join("OTJ_PremierDraft_All_Data.json").exists());
+    assert!(sets.join("BLB_QuickDraft_All_Data.json").exists());
+}

@@ -113,6 +113,8 @@ Wayland; `sticky` keeps the window visible on every workspace.
 ## Differences from the Python app
 
 - Its own data folder, see above.
+- The live draft keeps being recorded, and stays saved for a restart, while a
+  past draft is on screen. Recording also goes on after a restart mid-draft.
 - No Tk `.tcl` theme files. The built-in themes keep their names.
 - Columns are moved from the header's right-click menu instead of by dragging.
 - Suggested decks appear together when all are ready, and tier lists do not

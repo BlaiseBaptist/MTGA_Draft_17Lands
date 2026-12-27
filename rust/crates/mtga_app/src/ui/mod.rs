@@ -40,7 +40,7 @@ use mtga_core::notifications::update_latest_dataset;
 use mtga_core::paths::Paths;
 
 use crate::catalog;
-use crate::draft::{DemoDraft, DraftSnapshot};
+use crate::draft::{DemoDraft, DraftKey, DraftSnapshot};
 use crate::images::ImageCache;
 use crate::live::{self, Command, LiveDraft};
 use crate::resolver::Resolver;
@@ -124,6 +124,9 @@ pub struct MtgaApp {
     demo_options: Option<DemoOptions>,
     resolver: Resolver,
     loading: Option<Loading>,
+    /// The dataset that did not load, and its modification time. Tried again
+    /// when it changes.
+    failed: Option<(PathBuf, Option<SystemTime>)>,
     /// The user's dataset choice, and the event it was made for.
     chosen: Option<((String, String), PathBuf)>,
     /// Modification time of the loaded dataset, to notice a sync.
@@ -161,6 +164,7 @@ impl MtgaApp {
                 current: None,
                 session: Session::empty(&config.paths, database),
                 snapshot: DraftSnapshot::default(),
+                draft: DraftKey::default(),
                 analysis: Analysis::default(),
                 images: ImageCache::new(&ctx, config.paths.temp_folder().join("CardImages")),
                 actions: Vec::new(),
@@ -178,6 +182,7 @@ impl MtgaApp {
             demo_options: config.demo,
             resolver: Resolver::spawn(config.online, repaint(&ctx)),
             loading: None,
+            failed: None,
             chosen: None,
             loaded_at: None,
             syncing: None,
@@ -228,6 +233,7 @@ impl MtgaApp {
             ctx.request_repaint();
         });
         self.error = None;
+        self.failed = None;
         self.loading = Some(Loading { path, done });
     }
 
@@ -263,6 +269,11 @@ impl MtgaApp {
             Err(err) => {
                 log::error!("loading {}: {err}", path.display());
                 self.error = Some(err);
+                self.failed = Some((path.clone(), modified(&path)));
+                // After a choice that fails, the event's own dataset stays.
+                if self.chosen.take_if(|(_, chosen)| *chosen == path).is_none() {
+                    self.unload_dataset();
+                }
             }
         }
     }
@@ -331,9 +342,14 @@ impl MtgaApp {
             None => catalog::for_event(&self.core.files, &self.core.snapshot, latest),
         };
         let Some(wanted) = wanted else {
+            self.error = None;
             self.unload_dataset();
             return;
         };
+        if self.failed.as_ref() == Some(&(wanted.clone(), modified(&wanted))) {
+            self.unload_dataset();
+            return;
+        }
         let target = self
             .loading
             .as_ref()
@@ -341,6 +357,10 @@ impl MtgaApp {
             .or(self.core.current.as_ref());
         let stale = self.loading.is_none() && self.loaded_at != modified(&wanted);
         if target != Some(&wanted) || stale {
+            if self.core.current.as_ref() != Some(&wanted) {
+                // Another event's numbers must not show meanwhile.
+                self.unload_dataset();
+            }
             self.load_dataset(ctx, &wanted);
         }
     }
@@ -348,7 +368,7 @@ impl MtgaApp {
     fn poll_draft(&mut self, ctx: &egui::Context) {
         if let Some(demo) = &mut self.demo {
             if let Some(snapshot) = demo.poll() {
-                self.core.snapshot = snapshot;
+                self.core.show_snapshot(snapshot);
                 self.reanalyze();
             }
             return;
@@ -363,7 +383,7 @@ impl MtgaApp {
         }
         if let Some(update) = news.update {
             let before = self.event();
-            self.core.snapshot = update.snapshot.clone();
+            self.core.show_snapshot(update.snapshot.clone());
             self.update = update;
             if self.event() != before {
                 self.load_tiers();

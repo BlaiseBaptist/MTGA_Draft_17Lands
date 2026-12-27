@@ -4,6 +4,8 @@
 //! The log worker in `live` produces them from Arena; [`DemoDraft`] deals
 //! random packs from a dataset and lets the user take picks.
 
+use std::collections::HashMap;
+
 use mtga_core::log_scanner::HistoryEntry;
 
 /// Where the draft stands.
@@ -47,6 +49,55 @@ pub struct DraftSnapshot {
     pub draft_id: String,
     /// Arena's event entry; the only id a Sealed event has.
     pub transaction_id: String,
+}
+
+/// Which draft a snapshot belongs to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftKey {
+    event: [String; 2],
+    draft_id: String,
+    transaction_id: String,
+    /// Tells drafts without ids apart.
+    serial: u64,
+}
+
+impl DraftKey {
+    pub fn same(&self, other: &Self) -> bool {
+        // An id can be unknown at first, so only two known ones can differ.
+        let ids = [
+            (&self.draft_id, &other.draft_id),
+            (&self.transaction_id, &other.transaction_id),
+        ];
+        let known = || ids.iter().filter(|(a, b)| !a.is_empty() && !b.is_empty());
+        self.event == other.event
+            && known().all(|(a, b)| a == b)
+            && (known().next().is_some() || self.serial == other.serial)
+    }
+
+    /// The key for `next`, which came after `previous` with this key.
+    pub fn follow(&self, previous: &DraftSnapshot, next: &DraftSnapshot) -> Self {
+        let event = [next.set.clone(), next.event.clone()];
+        let goes_on = self.event == event && includes(&next.pool, &previous.pool);
+        Self {
+            event,
+            draft_id: next.draft_id.clone(),
+            transaction_id: next.transaction_id.clone(),
+            serial: self.serial + u64::from(!goes_on),
+        }
+    }
+}
+
+/// Whether `ids` holds every id of `earlier`, copies counted.
+pub fn includes(ids: &[String], earlier: &[String]) -> bool {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for id in ids {
+        *left.entry(id).or_default() += 1;
+    }
+    earlier.iter().all(|id| {
+        left.get_mut(id.as_str())
+            .and_then(|count| count.checked_sub(1).map(|rest| *count = rest))
+            .is_some()
+    })
 }
 
 /// SplitMix64: enough randomness for dealing demo packs, no dependency.
@@ -180,6 +231,45 @@ impl DemoDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_are_told_apart_by_id_or_by_their_pool() {
+        let shot = |draft: &str, entry: &str, pool: &[&str]| DraftSnapshot {
+            set: "OTJ".into(),
+            event: "QuickDraft".into(),
+            draft_id: draft.into(),
+            transaction_id: entry.into(),
+            pool: pool.iter().map(|id| (*id).to_owned()).collect(),
+            ..DraftSnapshot::default()
+        };
+        let follow = |shots: &[DraftSnapshot]| {
+            let mut last = (DraftKey::default(), DraftSnapshot::default());
+            let mut keys = Vec::new();
+            for next in shots {
+                last = (last.0.follow(&last.1, next), next.clone());
+                keys.push(last.0.clone());
+            }
+            keys
+        };
+        // The draft id arrives late; a look at another draft changes nothing.
+        let keys = follow(&[
+            shot("", "t1", &["1"]),
+            shot("d1", "t1", &["1", "2"]),
+            shot("d2", "t2", &["1", "2", "3"]),
+            shot("d1", "t1", &["1", "2"]),
+        ]);
+        assert!(keys[0].same(&keys[1]) && keys[1].same(&keys[3]));
+        assert!(!keys[1].same(&keys[2]));
+        // Without ids, a pool that starts over is another draft.
+        let keys = follow(&[
+            shot("", "", &["1"]),
+            shot("", "", &["1", "2"]),
+            shot("", "", &[]),
+            shot("", "", &["1", "2"]),
+        ]);
+        assert!(keys[0].same(&keys[1]));
+        assert!(!keys[1].same(&keys[3]));
+    }
 
     fn ids(n: usize) -> Vec<String> {
         (0..n).map(|i| i.to_string()).collect()

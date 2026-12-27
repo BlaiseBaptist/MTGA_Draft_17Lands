@@ -36,6 +36,7 @@ use crate::card_logic::{SetMetricsSource, TierData};
 use crate::card_utils::get_functional_cmc;
 use crate::configuration::to_pretty_json;
 use crate::constants::BASIC_LANDS;
+use crate::utils::write_atomic;
 
 /// Python: `HeuristicEvaluator`. Scores a card from Scryfall metadata alone
 /// (rarity, mana value, tags) on the 17Lands win-rate scale, 40.0 to 68.0.
@@ -148,6 +149,10 @@ impl HeuristicEvaluator {
 pub struct SealedVariant {
     pub name: String,
     pub main_deck_counts: IndexMap<String, i64>,
+    /// Saved copies the pool did not have when it was loaded, for example
+    /// because some cards had no name yet. Not in the deck, but saved with it.
+    #[serde(skip)]
+    pub unavailable: IndexMap<String, i64>,
 }
 
 impl SealedVariant {
@@ -156,7 +161,13 @@ impl SealedVariant {
         Self {
             name: name.into(),
             main_deck_counts: IndexMap::new(),
+            unavailable: IndexMap::new(),
         }
+    }
+
+    /// Whether nothing was put in this deck.
+    pub fn is_empty(&self) -> bool {
+        self.main_deck_counts.is_empty() && self.unavailable.is_empty()
     }
 
     /// Python: `add_card(card_name, count)`.
@@ -264,6 +275,7 @@ impl SealedSession {
             .and_then(|c| self.variants.get(c))
         {
             variant.main_deck_counts = source.main_deck_counts.clone();
+            variant.unavailable = source.unavailable.clone();
         }
 
         self.variants.insert(unique.clone(), variant);
@@ -408,14 +420,20 @@ impl SealedSession {
     /// as Python does.
     pub fn save_session(&self, temp_folder: &Path) -> bool {
         let path = temp_folder.join(format!("sealed_{}.json", self.session_id));
+        let mut variants = self.variants.clone();
+        for variant in variants.values_mut() {
+            for (name, count) in std::mem::take(&mut variant.unavailable) {
+                variant.add_card(&name, count);
+            }
+        }
         let data = SessionFileOut {
             session_id: &self.session_id,
             active_variant_name: &self.active_variant_name,
-            variants: &self.variants,
+            variants: &variants,
         };
         let result = to_pretty_json(&data)
             .map_err(std::io::Error::other)
-            .and_then(|json| fs::write(&path, json));
+            .and_then(|json| write_atomic(&path, json.as_bytes()));
         match result {
             Ok(()) => true,
             Err(error) => {
@@ -448,18 +466,20 @@ impl SealedSession {
         for (key, saved) in data.variants {
             let mut variant =
                 SealedVariant::new(saved.name.unwrap_or_else(|| "Unnamed Variant".to_owned()));
-            variant.main_deck_counts = saved
-                .main_deck_counts
-                .into_iter()
-                .filter_map(|(name, count)| {
-                    if BASIC_LANDS.contains(&name.as_str()) {
-                        Some((name, count))
-                    } else {
-                        let owned = *session.pool_inventory.get(&name)?;
-                        Some((name, count.min(owned)))
-                    }
-                })
-                .collect();
+            for (name, count) in saved.main_deck_counts {
+                if BASIC_LANDS.contains(&name.as_str()) {
+                    variant.main_deck_counts.insert(name, count);
+                    continue;
+                }
+                let owned = session.pool_inventory.get(&name).copied();
+                if count > owned.unwrap_or(0) {
+                    let missing = count - owned.unwrap_or(0);
+                    variant.unavailable.insert(name.clone(), missing);
+                }
+                if let Some(owned) = owned {
+                    variant.main_deck_counts.insert(name, count.min(owned));
+                }
+            }
             session.variants.insert(key, variant);
         }
         Some(session)

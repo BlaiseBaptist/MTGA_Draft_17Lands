@@ -11,7 +11,7 @@ use mtga_core::paths::Paths;
 
 use super::tabs::Tab;
 use crate::catalog::DatasetFile;
-use crate::draft::DraftSnapshot;
+use crate::draft::{DraftKey, DraftSnapshot};
 use crate::images::ImageCache;
 use crate::live;
 use crate::session::{Analysis, Session};
@@ -66,6 +66,8 @@ pub struct Core {
     pub current: Option<PathBuf>,
     pub session: Session,
     pub snapshot: DraftSnapshot,
+    /// Which draft `snapshot` shows.
+    pub draft: DraftKey,
     pub analysis: Analysis,
     pub images: ImageCache,
     pub actions: Vec<Action>,
@@ -74,6 +76,11 @@ pub struct Core {
 }
 
 impl Core {
+    pub fn show_snapshot(&mut self, snapshot: DraftSnapshot) {
+        self.draft = self.draft.follow(&self.snapshot, &snapshot);
+        self.snapshot = snapshot;
+    }
+
     pub fn save_config(&self) {
         write_configuration(&self.config, &self.config_file);
     }

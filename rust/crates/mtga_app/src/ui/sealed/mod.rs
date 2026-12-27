@@ -142,7 +142,7 @@ impl SealedStudio {
             },
         );
         if !open {
-            model::save(&studio.session, &core.paths.temp_folder());
+            // Every change was saved when it was made.
             self.studio = None;
         }
     }
@@ -254,6 +254,16 @@ impl Studio {
         }
         let session = model::restore(id, pool, &core.paths.temp_folder());
         let filters = Filters::default();
+        let incomplete = session
+            .variants
+            .values()
+            .any(|deck| !deck.unavailable.is_empty());
+        let message = incomplete.then(|| {
+            Message::warning(
+                "Some cards of the saved decks are not in the pool, perhaps because their names \
+                 are still being looked up. They stay saved; open the studio again later.",
+            )
+        });
         Self {
             view: View::new(&session, &filters),
             session,
@@ -263,7 +273,7 @@ impl Studio {
             deck_sort: SortBy::ManaValue,
             visual: true,
             dialog: None,
-            message: None,
+            message,
             generating: None,
             dataset_changed: false,
             focus: true,
@@ -343,7 +353,7 @@ impl Studio {
                     .clicked()
                 {
                     let mut decks = self.session.variants.values();
-                    if decks.any(|deck| !deck.main_deck_counts.is_empty()) {
+                    if decks.any(|deck| !deck.is_empty()) {
                         self.dialog = Some(Dialog::Generate);
                     } else {
                         self.generate(ui.ctx(), core);

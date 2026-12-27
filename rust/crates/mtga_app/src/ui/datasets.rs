@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use chrono::{Local, NaiveDate};
 use eframe::egui::{self, Align, ComboBox, Layout, ProgressBar, RichText, Sense, TextEdit, Ui};
 use egui_extras::{Column, TableBuilder};
-use mtga_core::configuration::{Configuration, write_configuration};
+use mtga_core::configuration::{CONFIG_LOCK, Configuration, write_configuration};
 use mtga_core::constants::{
     LIMITED_GROUPS_LIST, LIMITED_TYPE_LIST, START_DATE_DEFAULT, TIME_PERIOD_DEFAULT_LABEL,
     TIME_PERIOD_LABELS, time_period_value,
@@ -124,6 +124,8 @@ impl ui_progress::ProgressBar for Reporter {
 pub(super) struct DatasetsPanel {
     cache: LocalSetCache,
     rows: Vec<DatasetInfo>,
+    /// The rows being read, with the cache lent to the worker.
+    listing: Option<Receiver<(Vec<DatasetInfo>, LocalSetCache)>>,
     /// The catalog the rows were read for; a difference means files changed.
     listed: Option<Vec<DatasetFile>>,
     /// The synced manifest, and the catalog it was read for.
@@ -148,7 +150,7 @@ impl DatasetsPanel {
 
     /// `syncing` and `status` describe the background sync.
     pub fn show(&mut self, ui: &mut Ui, core: &mut Core, syncing: bool, status: &str) {
-        self.refresh(core, syncing);
+        self.refresh(ui.ctx(), core, syncing);
         self.prefill(core);
 
         egui::Panel::right("download_form")
@@ -206,7 +208,7 @@ impl DatasetsPanel {
             {
                 self.confirm = Some(Confirm::Reset);
             }
-            if syncing {
+            if syncing || self.listing.is_some() {
                 ui.spinner();
             }
             let text = if status.is_empty() {
@@ -219,18 +221,37 @@ impl DatasetsPanel {
         if !status.is_empty() && !self.note.is_empty() {
             ui.label(RichText::new(&self.note).color(theme::text_muted()));
         }
-        self.confirm_bar(ui, core);
+        self.confirm_bar(ui, core, syncing);
         self.table(ui, core);
     }
 
-    fn refresh(&mut self, core: &Core, syncing: bool) {
-        let synced = self.was_syncing && !syncing;
-        self.was_syncing = syncing;
-        if !synced && self.listed.as_ref() == Some(&core.files) {
-            return;
+    /// Read the dataset list again when files changed. That can mean reading
+    /// every file, so it runs on a worker and the old rows stay meanwhile.
+    fn refresh(&mut self, ctx: &egui::Context, core: &Core, syncing: bool) {
+        if self.was_syncing && !syncing {
+            self.listed = None;
         }
-        self.listed = Some(core.files.clone());
-        self.rows = list(&core.paths, &mut self.cache);
+        self.was_syncing = syncing;
+        if let Some(listing) = &self.listing {
+            match listing.try_recv() {
+                Ok((rows, cache)) => (self.rows, self.cache) = (rows, cache),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => log::error!("the dataset list reader stopped"),
+            }
+            self.listing = None;
+        }
+        if self.listed.as_ref() != Some(&core.files) {
+            self.listed = Some(core.files.clone());
+            let (tx, rx) = mpsc::channel();
+            let (ctx, paths) = (ctx.clone(), core.paths.clone());
+            let mut cache = std::mem::take(&mut self.cache);
+            std::thread::spawn(move || {
+                let rows = list(&paths, &mut cache);
+                let _ = tx.send((rows, cache));
+                ctx.request_repaint();
+            });
+            self.listing = Some(rx);
+        }
         if let Some(name) = &self.selected
             && !self.rows.iter().any(|row| &file_name(row) == name)
         {
@@ -438,7 +459,7 @@ impl DatasetsPanel {
         }
     }
 
-    fn confirm_bar(&mut self, ui: &mut Ui, core: &mut Core) {
+    fn confirm_bar(&mut self, ui: &mut Ui, core: &mut Core, syncing: bool) {
         let Some(confirm) = &self.confirm else { return };
         let question = match confirm {
             Confirm::Delete(name) => format!(
@@ -478,6 +499,11 @@ impl DatasetsPanel {
                 };
                 return;
             }
+            // One may have started while the question was open.
+            Some(Confirm::Reset) if syncing || self.download.is_some() => {
+                self.note = "Wait for the running download, then reset the datasets.".into();
+                return;
+            }
             Some(Confirm::Reset) => {
                 let removed = clear_set_history(&core.paths, &mut self.cache);
                 self.note = format!("Removed {removed} dataset(s).");
@@ -511,10 +537,12 @@ impl DatasetsPanel {
 
     fn table(&mut self, ui: &mut Ui, core: &mut Core) {
         if self.rows.is_empty() {
-            placeholder(
-                ui,
-                "No datasets yet. Sync the official ones or download one.",
-            );
+            let text = if self.listing.is_some() {
+                "Reading the datasets…"
+            } else {
+                "No datasets yet. Sync the official ones or download one."
+            };
+            placeholder(ui, text);
             return;
         }
         const HEADERS: [&str; 7] = [
@@ -924,7 +952,9 @@ fn delete(
         config.card_data.excluded_datasets = previous;
         return Err("Could not save the settings, so no file was removed.".into());
     }
-    // A running sync must know before the file disappears.
+    // The sync checks the exclusions and installs its file under this lock, so
+    // it cannot put a file back after it was removed here.
+    let _guard = CONFIG_LOCK.lock();
     set_excluded(excluded, &config.card_data.excluded_datasets);
     let mut removed = 0;
     let mut failures = Vec::new();
@@ -1019,6 +1049,25 @@ mod tests {
         assert_eq!(*f.excluded.lock().unwrap(), [HOB]);
         let saved = fs::read_to_string(&f.config_file).unwrap();
         assert!(saved.contains(HOB));
+    }
+
+    #[test]
+    fn an_install_that_already_passed_its_check_is_removed_too() {
+        let mut f = folder(&[HOB]);
+        let (locked, wait) = mpsc::channel();
+        let (sets, excluded) = (f.sets.clone(), Arc::clone(&f.excluded));
+        // What the sync does at the end of a download.
+        let sync = std::thread::spawn(move || {
+            let _guard = CONFIG_LOCK.lock();
+            assert!(excluded.lock().unwrap().is_empty());
+            locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            fs::write(sets.join(HOB), "new").unwrap();
+        });
+        wait.recv().unwrap();
+        assert_eq!(f.delete(&[HOB]), Ok(1));
+        sync.join().unwrap();
+        assert!(!f.sets.join(HOB).exists());
     }
 
     // test_delete_dataset_requires_saved_exclusion

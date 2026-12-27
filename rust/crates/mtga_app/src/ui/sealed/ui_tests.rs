@@ -38,6 +38,7 @@ impl Harness {
             current: None,
             session: Session::empty(&paths, None),
             snapshot: DraftSnapshot::default(),
+            draft: crate::draft::DraftKey::default(),
             analysis: Analysis::default(),
             images: ImageCache::new(&ctx, dir.path().join("images")),
             actions: Vec::new(),
